@@ -3283,8 +3283,9 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 /// that lock while other threads map, unmap or protect. An entry goes when
 /// the runtime tells of a change to its blocks (allocated, remapped,
 /// unmapped, freed, split: [`holes_changed`]) and after
-/// `VICTORY_HOLE_CACHE_MS` (250) in any case, for a commit the runtime does
-/// not see. Idea and measurements shared by a community member (cache a
+/// `VICTORY_HOLE_CACHE_MS` (1,000) in any case, for a commit the runtime does
+/// not see (run 196 at 250: 12,900 hits, 1,210 misses, none dropped by a
+/// change; runs 197/198 at 1,000/4,000: 33.6/33.8 ms against 34.0-34.6). Idea and measurements shared by a community member (cache a
 /// 64 KiB slot's answer, drop it on your own memory hooks).
 /// `VICTORY_HOLE_CACHE_MS=0`: asked every time, as before.
 static HOLES_KNOWN: Mutex<std::collections::BTreeMap<usize, (usize, u64)>> = Mutex::new(std::collections::BTreeMap::new());
@@ -3295,7 +3296,7 @@ pub(crate) static HOLES_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std
 
 fn hole_cache_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_HOLE_CACHE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
+    *MS.get_or_init(|| std::env::var("VICTORY_HOLE_CACHE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
 }
 
 /// The runtime changed title memory `[at, at + len)`: what [`HOLES_KNOWN`]
