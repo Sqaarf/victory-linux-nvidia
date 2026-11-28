@@ -87,8 +87,19 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 : "${VICTORY_WIDE_WORKERS:=6}"
 # The pipelines each run creates are recorded, for `play.sh warm`.
 : "${VICTORY_PIPELINE_BOOK:=1}"
-# 1080p output instead of the native 4K: leaves VRAM for textures on 12 GB cards.
+# Output size: RESOLUTION=720p, 1080p (the default), 1440p or 4k (or VICTORY_OUTPUT=<w>x<h>, one of
+# 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160). 1080p instead of the Series X's native 4K
+# leaves VRAM for textures on 12 GB cards.
+case "${RESOLUTION:-}" in
+  720p) : "${VICTORY_OUTPUT:=1280x720}" ;;
+  1080p) : "${VICTORY_OUTPUT:=1920x1080}" ;;
+  1440p) : "${VICTORY_OUTPUT:=2560x1440}" ;;
+  4k|4K|2160p) : "${VICTORY_OUTPUT:=3840x2160}" ;;
+esac
 : "${VICTORY_OUTPUT:=1920x1080}"
+# Render size: the title renders at 2/3 of the output and upscales it (1280x720 for 1080p).
+# RENDER=native renders at the output size itself (VICTORY_RENDER_SCALE=1.0; 0.5 to 1.0 accepted).
+[[ "${RENDER:-}" == native ]] && : "${VICTORY_RENDER_SCALE:=1.0}"
 # The title's ray-traced light (structure builder and the programs that walk it).
 # Without it shadowed areas are black and the stand-in ambient washes out the rest.
 : "${VICTORY_RAYS:=1}"
@@ -144,6 +155,8 @@ if [[ "${1:-}" == warm || "${1:-}" == shaders ]]; then
   exec wine "$EXE" "$@"
 fi
 TITLE="$VICTORY_GAME_DIR\\game_scarlett_master.exe"
+echo "Output ${VICTORY_OUTPUT}, render scale ${VICTORY_RENDER_SCALE:-2/3, the game default} (${CONSOLE:-series-x}); change with RESOLUTION=720p|1080p|1440p|4k and RENDER=native." >&2
+echo "If the game still runs at 4K, look for 'resolution: ... Differs' below: another build of the game than 1.0.2.1." >&2
 # PERF=1: under `perf record` (user space with call chains) into $WORK/perf-<time>.data;
 # with kernel.yama.ptrace_scope=1 perf profiles only what it starts itself.
 if [[ "${PERF:-0}" == 1 ]]; then

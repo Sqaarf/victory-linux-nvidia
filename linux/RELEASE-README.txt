@@ -57,6 +57,20 @@ HOW TO PLAY
    It remembers your dump folder.
 
 
+RESOLUTION
+----------
+The game runs in the Series X profile, whose native output is 4K. The launcher
+sets it to 1080p by default, and the game renders at 2/3 of that (1280x720)
+and upscales it. Change either one when you start it:
+    RESOLUTION=1440p ./start.sh      (720p, 1080p, 1440p or 4k)
+    RENDER=native ./start.sh         (renders at the full output size: sharper,
+                                      slower)
+The terminal says which output and render scale are in use at launch. If the
+game still runs at 4K, look in the terminal for a line starting with
+"resolution:" that ends in "Differs": your dump is another build of the game
+than 1.0.2.1, and the size patch is not applied to it.
+
+
 MAKE IT FASTER (OPTIONAL, RECOMMENDED)
 --------------------------------------
 Wine's stock server spends 35-40% of the CPU on this game's memory mappings.
