@@ -188,14 +188,15 @@ fn most() -> f32 {
 }
 
 /// Probe colours taken as garbage (`VICTORY_AMBIENT_FILTER`): 0 none,
-/// 1 magenta and neon green, 2 electric blue too (after coastingVI's
-/// `is_garbage_probe`, codeberg.org/erry/coasting 76667f7). Red, blue and
-/// purple foliage was reported by a tester.
+/// 1 magenta and neon green, 2 (default) electric blue too (after
+/// coastingVI's `is_garbage_probe`, codeberg.org/erry/coasting 76667f7).
+/// Red, blue and purple foliage was reported by a tester; with 2 it is
+/// green again (confirmed in game, 2026-11-28).
 fn filter() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
-        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(2.0);
         if v > 0.0 {
             tracing::info!(filter = v, "probe colours taken as garbage (VICTORY_AMBIENT_FILTER)");
         }
