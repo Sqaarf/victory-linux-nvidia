@@ -3073,7 +3073,7 @@ fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
 /// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
@@ -3082,7 +3082,7 @@ fn is_view(start: usize, end: usize) -> bool {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        let n = crate::vquery::query(4, at as *const _, &mut info);
         if n == 0 {
             return false;
         }
@@ -3277,12 +3277,12 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
 fn uncommitted_end(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+        MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+    let n = crate::vquery::query(5, (block * BLOCK) as *const _, &mut info);
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
@@ -3697,12 +3697,12 @@ fn came_back(at: usize, write: bool) -> bool {
 /// Whether `at` is in a committed page of a view that can be read.
 fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let n = crate::vquery::query(6, at as *const _, &mut info);
     n != 0
         && info.State == MEM_COMMIT
         && info.Type == MEM_MAPPED
@@ -3850,12 +3850,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION};
     let ask = |address: usize| {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
-        let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+        let n = crate::vquery::query(7, address as *const _, &mut info);
         (n != 0 && info.AllocationBase as usize == at)
             .then(|| (info.BaseAddress as usize).saturating_add(info.RegionSize))
     };
@@ -4019,7 +4019,7 @@ pub(crate) fn install() {
 /// set.
 fn rearm_guard(at: Option<usize>) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, VirtualProtect,
     };
     let done = at.is_some_and(|at| {
         let page = at / KERNEL_PAGE * KERNEL_PAGE;
@@ -4029,7 +4029,7 @@ fn rearm_guard(at: Option<usize>) -> bool {
         // SAFETY: valid out pointers of the right size; the protection change is of one page, and
         // only if that page is committed.
         unsafe {
-            VirtualQuery(page as *const _, &mut info, size_of_val(&info)) != 0
+            crate::vquery::query(8, page as *const _, &mut info) != 0
                 && info.State == MEM_COMMIT
                 && VirtualProtect(page as *const _, KERNEL_PAGE, info.Protect | PAGE_GUARD, &mut old) != 0
         }
@@ -4057,12 +4057,12 @@ fn not_rearmed(at: Option<usize>) {
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
     };
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    let n = crate::vquery::query(9, at as *const _, &mut info);
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
 }
 
@@ -4263,7 +4263,7 @@ mod tests {
         // SAFETY: plain data the query fills in.
         unsafe {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+            crate::vquery::query(10, at as *const _, &mut info);
             info.Protect
         }
     }
