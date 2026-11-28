@@ -12823,8 +12823,11 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // A pixel shader's float colour (a render target, `kind` 16).
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12835,6 +12838,26 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            // `VICTORY_NAN_GUARD=1`: NaN out as 0, ±Inf as ±65504.
+            let x = if target && super::shader::nan_guard() {
+                let c = self.cur;
+                let bits = self.as_int(x);
+                let mag = self.s.m.i32(0x7FFF_FFFF);
+                let abs = self.s.m.bin(c, Bin::And, bits, mag);
+                let inf_bits = self.s.m.i32(0x7F80_0000);
+                let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+                let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+                let sign_bit = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+                let big = self.s.m.i32(65504f32.to_bits());
+                let big = self.s.m.bin(c, Bin::Or, sign, big);
+                let zero = self.s.m.i32(0);
+                let r = self.s.m.select(c, inf, big, bits);
+                let r = self.s.m.select(c, nan, zero, r);
+                self.as_float(r)
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),

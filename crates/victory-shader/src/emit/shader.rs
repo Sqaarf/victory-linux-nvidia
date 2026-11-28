@@ -209,6 +209,16 @@ thread_local! {
     pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_NAN_GUARD=1` (off by default): pixel shaders' float colour
+/// exports carry 0 for a NaN and ±65504 for ±Inf, so a bad pixel cannot
+/// spread through temporal history and blur into speckles or bright squares
+/// (coastingVI's port of Neptune 25fbf69). Part of the translation: the
+/// shader cache keys on the switch.
+pub fn nan_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NAN_GUARD").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
 /// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
 /// so the host can give the card the title's bytes where they are (16-byte aligned, which a

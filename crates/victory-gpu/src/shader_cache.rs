@@ -95,6 +95,10 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // `VICTORY_NAN_GUARD=1`: colour exports guarded. Only when on.
+        if victory_shader::emit::nan_guard() {
+            bytes.extend_from_slice(b"VICTORY_NAN_GUARD=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
