@@ -57,7 +57,10 @@ pub(crate) fn log(frames: f64) {
             parts.push(format!("{name} {:.0} ({:.2} ms)", calls as f64 / frames, nanos as f64 / 1e6 / frames));
         }
     }
-    if !parts.is_empty() {
-        tracing::info!("VirtualQuery per frame, by the place that asks: {}", parts.join("; "));
-    }
+    let holes = crate::watch::HOLES_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    parts.push(format!(
+        "holes known (VICTORY_HOLE_CACHE_MS): {:.0} hits, {:.0} misses, {:.0} dropped by the runtime's changes",
+        holes[0], holes[1], holes[2]
+    ));
+    tracing::info!("VirtualQuery per frame, by the place that asks: {}", parts.join("; "));
 }

@@ -3289,6 +3289,10 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 /// `VICTORY_HOLE_CACHE_MS=0`: asked every time, as before.
 static HOLES_KNOWN: Mutex<std::collections::BTreeMap<usize, (usize, u64)>> = Mutex::new(std::collections::BTreeMap::new());
 
+/// [`HOLES_KNOWN`]'s hits, misses and entries dropped by [`holes_changed`],
+/// since the last line (diagnostics).
+pub(crate) static HOLES_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn hole_cache_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| std::env::var("VICTORY_HOLE_CACHE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
@@ -3304,10 +3308,12 @@ fn holes_changed(at: usize, len: usize) {
     let mut known = HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     // An entry that begins before `first` may reach into the range.
     let reach: Vec<usize> = known.range(..first).next_back().filter(|(_, e)| e.0 > first).map(|(&b, _)| b).into_iter().collect();
-    for b in reach {
+    for &b in &reach {
         known.remove(&b);
     }
     let inside: Vec<usize> = known.range(first..last).map(|(&b, _)| b).collect();
+    #[cfg(feature = "diagnostics")]
+    HOLES_COUNTS[2].fetch_add((inside.len() + reach.len()) as u64, std::sync::atomic::Ordering::Relaxed);
     for b in inside {
         known.remove(&b);
     }
@@ -3326,9 +3332,13 @@ fn uncommitted_end_known(block: usize) -> usize {
         if let Some(&(end, at)) = known.get(&block)
             && now.saturating_sub(at) < ms
         {
+            #[cfg(feature = "diagnostics")]
+            HOLES_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return end;
         }
     }
+    #[cfg(feature = "diagnostics")]
+    HOLES_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let end = uncommitted_end(block, 12);
     if end > block {
         HOLES_KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(block, (end, now));
