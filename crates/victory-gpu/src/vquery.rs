@@ -10,23 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 
 /// The places that ask.
-pub(crate) const SITES: [&str; 12] = [
+pub(crate) const SITES: [&str; 14] = [
     "texture committed_by_query",
     "texture mapped_bytes",
     "copystat regions",
     "copystat source",
     "watch is_view",
-    "watch uncommitted_end",
+    "watch uncommitted_end (look_at_holes)",
     "watch readable_view",
     "watch allocation_end",
     "watch rearm_guard",
     "watch writable",
     "watch protection",
     "host read_sparse",
+    "watch uncommitted_end (a range taken)",
+    "watch uncommitted_end (protect)",
 ];
 
-static CALLS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-static NANOS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static CALLS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static NANOS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 /// `VirtualQuery(at, info)` for place `site` (an index into [`SITES`]).
 pub(crate) fn query(site: usize, at: *const core::ffi::c_void, info: &mut MEMORY_BASIC_INFORMATION) -> usize {
