@@ -108,11 +108,15 @@ stamp="$(sha256sum "$EXE" | cut -c1-16)"
 if [[ "$(cat "$WORK/.shaders-done" 2>/dev/null)" != "$stamp" ]]; then
   say "Translating the game's shaders (once per version; this can take several minutes)..."
   log="$WORK/shaders.log"
-  if "$PLAY" shaders "Z:${DUMP//\//\\}\\shaders.rpf" > "$log" 2>&1; then
-    grep -vE 'MESA|pci id|dri2|^info:|^warn:|fixme' "$log" | tail -3
+  set +e
+  "$PLAY" shaders "Z:${DUMP//\//\\}\\shaders.rpf" 2>&1 \
+    | tee "$log" \
+    | grep --line-buffered -vE 'MESA|pci id|dri2|^info:|^warn:|fixme|vkd3d-proton|CreateDXGIFactory'
+  status="${PIPESTATUS[0]}"
+  set -e
+  if (( status == 0 )); then
     echo "$stamp" > "$WORK/.shaders-done"
   else
-    status=$?
     grep -E 'err:module|error|Error|panicked' "$log" | tail -5 >&2 || true
     die "translating the shaders failed (exit $status); the whole output is in $log"
   fi
@@ -122,7 +126,7 @@ fi
 if [[ "${SKIP_WARM:-0}" != 1 && -f "$WORK/victory-cache/pipelines/known-pipelines.bin" ]]; then
   say "Building pipelines found by earlier runs (only new ones; the first time after a run or an"
   say "update this can take up to ~30 min, later launches a few seconds; SKIP_WARM=1 skips it)..."
-  "$PLAY" warm 2>&1 | grep -E 'pipelines known|made in' || true
+  "$PLAY" warm 2>&1 | grep --line-buffered -E 'pipelines known|warm:| of |made in|pipeline ' || true
 elif [[ ! -f "$WORK/victory-cache/pipelines/known-pipelines.bin" ]]; then
   say "First run: pipelines are compiled while you play, so it stutters and drops frames. Quit after"
   say "the opening cutscene or so; the next ./start.sh builds them ahead and later runs are smooth."

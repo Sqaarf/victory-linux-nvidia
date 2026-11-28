@@ -393,14 +393,29 @@ pub fn run(
     Ok(())
 }
 
+/// Format a duration in seconds as `42s`, `3m 12s`, or `1h 04m`.
+fn fmt_duration(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
@@ -413,27 +428,71 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 continue;
             };
             let jobs = sources(&data);
+            let total = jobs.len();
+            if total == 0 {
+                continue;
+            }
+            println!(
+                "shaders: {} ({total} containers, {threads} threads)",
+                entry.path().display()
+            );
+            let _ = std::io::stdout().flush();
+            let file_started = Instant::now();
+            let last_report = Mutex::new(Instant::now());
+            let processed = AtomicUsize::new(0);
+            let file_done = AtomicUsize::new(0);
+            let file_failed = AtomicUsize::new(0);
+            let file_dups = AtomicUsize::new(0);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
+                for _ in 0..threads.min(total) {
                     s.spawn(|| {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
+                            let Some(bytes) = job.bytes() else {
+                                processed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                file_dups.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                match victory_hle::modules::d3d12x::precompile(&bytes) {
+                                    Ok(_) => {
+                                        done.fetch_add(1, Ordering::Relaxed);
+                                        file_done.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(why) => {
+                                        file_failed.fetch_add(1, Ordering::Relaxed);
+                                        let mut failed = lock(&failed);
+                                        failed
+                                            .entry(why)
+                                            .or_insert_with(|| (0, hash.to_hex()[..16].to_owned()))
+                                            .0 += 1;
                                     }
                                 }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
+                            }
+                            let n = processed.fetch_add(1, Ordering::Relaxed) + 1;
+                            let due = n.is_multiple_of(500) || n == total;
+                            if let Ok(mut last) = last_report.try_lock()
+                                && (due || last.elapsed() >= Duration::from_secs(5))
+                            {
+                                *last = Instant::now();
+                                let elapsed = file_started.elapsed().as_secs_f64();
+                                let rate = if elapsed > 0.05 { n as f64 / elapsed } else { 0.0 };
+                                let eta = if rate > 0.0 && n < total {
+                                    fmt_duration((total - n) as f64 / rate)
+                                } else {
+                                    "0s".to_owned()
+                                };
+                                let pct = 100.0 * n as f64 / total as f64;
+                                println!(
+                                    "shaders: {n}/{total} ({pct:.1}%) | {} cached, {} unsupported, {} dup | {} elapsed, ETA ~{eta} ({rate:.0}/s)",
+                                    file_done.load(Ordering::Relaxed),
+                                    file_failed.load(Ordering::Relaxed),
+                                    file_dups.load(Ordering::Relaxed),
+                                    fmt_duration(elapsed),
+                                );
+                                let _ = std::io::stdout().flush();
                             }
                         }
                     });
@@ -456,6 +515,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (why, (n, hash)) in failed.iter().filter(|(w, _)| !empty(w)) {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    let _ = std::io::stdout().flush();
     Ok(())
 }
 

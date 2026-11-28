@@ -68,9 +68,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    let _ = std::io::stdout().flush();
+    let total = all.len();
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize, Instant::now()));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -89,8 +91,24 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count % 1000 == 0 {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                            let due = count % 500 == 0 || count == total || state.3.elapsed() >= Duration::from_secs(5);
+                            if due && total > 0 {
+                                state.3 = Instant::now();
+                                let elapsed = began.elapsed().as_secs_f64();
+                                let rate = if elapsed > 0.05 { count as f64 / elapsed } else { 0.0 };
+                                let eta = if rate > 0.0 && count < total {
+                                    fmt_duration((total - count) as f64 / rate)
+                                } else {
+                                    "0s".to_owned()
+                                };
+                                let pct = 100.0 * count as f64 / total as f64;
+                                println!(
+                                    "warm: {count}/{total} ({pct:.1}%) | {} elapsed, ETA ~{eta} ({rate:.1}/s) | {} skipped, {} bad",
+                                    fmt_duration(elapsed),
+                                    state.1,
+                                    state.2,
+                                );
+                                let _ = std::io::stdout().flush();
                             }
                             drop(state);
                             // One with no host pipeline was left out (a
@@ -107,6 +125,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
+                                let _ = std::io::stdout().flush();
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
@@ -118,7 +137,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut times, refused, crashed, _) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -131,7 +150,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    let _ = std::io::stdout().flush();
     Ok(())
+}
+
+fn fmt_duration(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
