@@ -177,6 +177,32 @@ fn air() -> f32 {
     })
 }
 
+/// The most of what the title's program left that counts, as a multiple of
+/// the estimate's brightness (`VICTORY_AMBIENT_MOST`, 4; coastingVI uses 2.2).
+fn most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0)
+    })
+}
+
+/// Probe colours taken as garbage (`VICTORY_AMBIENT_FILTER`): 0 none,
+/// 1 magenta and neon green, 2 electric blue too (after coastingVI's
+/// `is_garbage_probe`, codeberg.org/erry/coasting 76667f7). Red, blue and
+/// purple foliage was reported by a tester.
+fn filter() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        if v > 0.0 {
+            tracing::info!(filter = v, "probe colours taken as garbage (VICTORY_AMBIENT_FILTER)");
+        }
+        v
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -202,7 +228,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float filter;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -444,6 +470,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    // Probe memory the program never wrote can hold any colour: magenta,
+    // neon green or electric blue blocks (coastingVI's filter, filter > 0;
+    // blue too with filter > 1.5). Taken as nothing; the estimate stands.
+    if (filter > 0.5) {
+        bool bad = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02)
+            || (was.g > 1.8 * max(was.r, was.b) && was.g > 0.05)
+            || (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02);
+        if (bad) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -695,8 +730,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = most().to_bits();
     words[10] = air().to_bits();
+    words[11] = filter().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
