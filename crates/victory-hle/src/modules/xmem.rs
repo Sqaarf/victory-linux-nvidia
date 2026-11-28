@@ -186,6 +186,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 && constrained && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    // Write-combined (the console's 0x400): memory the title's CPU writes
+    // and does not read (`VICTORY_WC_NO_BACK`, victory-gpu `wc`).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }

@@ -101,6 +101,10 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wc;
+#[cfg(windows)]
+pub use wc::title_memory_write_combined;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
