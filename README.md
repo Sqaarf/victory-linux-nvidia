@@ -23,11 +23,11 @@ donations buy nothing but time spent on the next fix.
 Measured in the opening prison scenes (Series X profile, 1080p output) on the test machine below.
 Every number is from a scripted run: launch, wait for the scene, measure 150 s.
 
-| | Start of the tuning (run 56) | Runs 85–90 | Runs 113–120 | Runs 138–157 (v0.1.2) | Now (run 170) |
+| | Start of the tuning (run 56) | Runs 85–90 | Runs 113–120 | Runs 138–157 (v0.1.2) | Now (runs 191–197) |
 |---|---|---|---|---|---|
-| Steady gameplay | ~128 ms a frame (7.8 fps) | ~51 ms (~19 fps) | ~43 ms (~23 fps) | ~41.5 ms (~24 fps) | **~39.9 ms (~25 fps)** |
-| GPU busy | | ~87–92 % | ~68 % | ~74–76 % | ~78 % |
-| Draws a frame | ~3,700 | ~4,000–4,800 | ~4,800 | ~4,100 | ~4,400 |
+| Steady gameplay | ~128 ms a frame (7.8 fps) | ~51 ms (~19 fps) | ~43 ms (~23 fps) | ~41.5 ms (~24 fps) | **~33.6 ms (~29.7 fps)** |
+| GPU busy | | ~87–92 % | ~68 % | ~74–76 % | ~80 % |
+| Draws a frame | ~3,700 | ~4,000–4,800 | ~4,800 | ~4,100 | ~4,000–4,200 |
 | VRAM in use (of 12 GB) | | | | ~10.8–11.3 GB, peaks ~11.6 GB | ~11.1 GB, peak ~11.6 GB |
 
 "Steady" is the mean of a run's last ten frame-rate lines; the first lines of a run include the heavy
@@ -73,6 +73,8 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Three list-translating threads on CPUs of up to 12 threads, six above (`VICTORY_THIN_THREADS`) | TRIDENT's CPU advice | 43.4 → 42.7 ms on a 6-core CPU |
 | Descriptor records without a placed texture skip the heap-wide lock six threads queued on | this fork | 42.7 → 41.8 ms |
 | Shader writes in copies of write-combined title memory stay on the card (`VICTORY_WC_NO_BACK`, on; `0` turns it off) | [claude-enjoyer-6205-victory](https://github.com/claude-enjoyer-6205/claude-enjoyer-6205-victory) | copy-back 32 → 0.6 MB a frame; ~46 → ~41 ms in back-to-back runs |
+| Windows of title memory outside buffers read by the card in place (`VICTORY_INPLACE=1`, on) | upstream switch, turned on | ~39 → ~36.8 ms; buffers in place were measured too and lose (the card reads them over PCIe) |
+| Holes in title memory remembered per 64 KiB block for 1 s instead of asking Wine every time (`VICTORY_HOLE_CACHE_MS`, 1000; `0` turns it off) | this fork, from a community member's measurements | ~11,500 `VirtualQuery` calls a frame, each a page walk under Wine's memory lock: **37.1 → 33.6 ms** |
 | 19 fixes from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (translator: division with zero operands, wave64 lane bits in halves mode, scalar bounds; GPU: descriptor slots of split submissions, timestamp fences, alias pinning, texture formats 189–191; XMem page numbers) | VIctory-NVIDIA and its contributors | 41.2 → 39.9 ms with a fresh shader cache (run 170) |
 
 ### Picture
