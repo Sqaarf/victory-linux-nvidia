@@ -2151,11 +2151,14 @@ struct Ship {
 /// ([`Ship`]); 2 ships them and fetches them as well, and counts pieces
 /// whose shipped bytes are not those fetched (a check, slower). Off by
 /// default; never with `VICTORY_FETCH_CHECK` (its hashes need the fetch).
+/// Only with [`relay_copy`]: the merge takes a landing's pieces as of the
+/// sends its flights ran behind, which is what the compare saw; a fetch on
+/// the drawing queue is taken as of the sends before it, later than that.
 fn ship_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_SHIP").as_deref() {
-        Ok("1") if relay() && !torn::on() => 1,
-        Ok("2") if relay() && !torn::on() => 2,
+        Ok("1") if relay() && relay_copy() && !torn::on() => 1,
+        Ok("2") if relay() && relay_copy() && !torn::on() => 2,
         _ => 0,
     })
 }
