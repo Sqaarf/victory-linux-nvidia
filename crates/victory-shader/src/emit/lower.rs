@@ -4092,6 +4092,42 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// `VICTORY_NAN_GUARD=1`: a float a pixel program exports to a float colour
+    /// target, or an image store writes, with NaN made 0 and an infinity
+    /// ±65504. The console writes HDR light to R9G9B9E5, which holds neither;
+    /// the host's stand-in (R11G11B10_FLOAT) keeps them, and one NaN or
+    /// infinity then sets auto-exposure to black or white, blows bloom out, and
+    /// stays in the histories the title blends into each frame (dakisback2's
+    /// hardware ray tracing: white and black frames without it). `strict`
+    /// (float targets): every NaN; otherwise only the default quiet NaN
+    /// (0x7FC00000, either sign) and infinities, as an image store may carry an
+    /// integer's bits. Off: `f` as it is.
+    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+        if !super::shader::nan_guard() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
+            let quiet = self.s.m.i32(0x7FC0_0000);
+            self.s.m.cmp(c, pred::EQ, abs, quiet)
+        };
+        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let big = self.s.m.bin(c, Bin::Or, sign, big);
+        let zero = self.s.m.i32(0);
+        let r = self.s.m.select(c, inf, big, bits);
+        let r = self.s.m.select(c, nan, zero, r);
+        self.as_float(r)
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
@@ -11484,6 +11520,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // The NaN guard ([`Self::nan_guard`]): the view's format is not
+            // known here, so only the default NaN and infinities, which a texel
+            // of an integer format seldom is (dakisback2, after willy's build).
+            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -12894,26 +12934,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            // `VICTORY_NAN_GUARD=1`: NaN out as 0, ±Inf as ±65504.
-            let x = if target && super::shader::nan_guard() {
-                let c = self.cur;
-                let bits = self.as_int(x);
-                let mag = self.s.m.i32(0x7FFF_FFFF);
-                let abs = self.s.m.bin(c, Bin::And, bits, mag);
-                let inf_bits = self.s.m.i32(0x7F80_0000);
-                let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
-                let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
-                let sign_bit = self.s.m.i32(0x8000_0000);
-                let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
-                let big = self.s.m.i32(65504f32.to_bits());
-                let big = self.s.m.bin(c, Bin::Or, sign, big);
-                let zero = self.s.m.i32(0);
-                let r = self.s.m.select(c, inf, big, bits);
-                let r = self.s.m.select(c, nan, zero, r);
-                self.as_float(r)
-            } else {
-                x
-            };
+            // `VICTORY_NAN_GUARD=1`: NaN out as 0, ±Inf as ±65504 ([`Self::nan_guard`]).
+            let x = if target { self.nan_guard(x, true) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
