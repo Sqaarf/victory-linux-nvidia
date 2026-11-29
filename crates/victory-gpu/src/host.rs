@@ -2177,7 +2177,9 @@ fn ship_bytes() -> u64 {
 /// pieces fetched though they differed (the ring was full or they were not
 /// compared), landings that waited for no fetch, and (mode 2) pieces whose
 /// shipped bytes were not those fetched.
-static SHIP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Mode 2 also: shipped pieces whose whole bytes in the ring do not hash to
+/// what the compare found (a wrong ship, not a later write the fetch saw).
+static SHIP_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The bit of a piece's fetch offset that says its bytes are in the ring:
 /// the rest is their address.
@@ -4211,7 +4213,14 @@ fn late_line(frames: f64) {
                 if ship_mode() == 2 { "shipped and fetched as well" } else { "landed from the ring" },
                 t[2],
                 t[3],
-                if ship_mode() == 2 { format!(", {:.2} shipped pieces NOT what the fetch brought", t[4]) } else { String::new() },
+                if ship_mode() == 2 {
+                    format!(
+                        ", {:.2} shipped pieces NOT what the fetch brought (the fetch runs later), {:.2} NOT what the compare hashed (wrong)",
+                        t[4], t[5]
+                    )
+                } else {
+                    String::new()
+                },
             );
         }
         if send::own() {
@@ -5368,8 +5377,19 @@ impl Host {
                                     SHIP_STATS[1].fetch_add((hi - lo) as u64, Ordering::Relaxed);
                                 }
                                 _ => {
-                                    if let Some(ring) = ring {
+                                    if let (Some(ring), Some((at, base, size))) = (ring, shipped) {
                                         checks.push((total, ring, hi - lo));
+                                        // The whole piece, as the compare hashed it.
+                                        let (hlo, hhi) = r.shadow.card_hashed(r.span.first + p);
+                                        let start = at[dword].wrapping_add(hlo as u32) as u64;
+                                        if hlo < hhi && start + (hhi - hlo) as u64 <= size {
+                                            // SAFETY: the ring's mapping holds those bytes; the
+                                            // compare that wrote them has run.
+                                            let bytes = unsafe { std::slice::from_raw_parts((base + start as usize) as *const u8, hhi - hlo) };
+                                            if torn::hash(bytes) != torn::folded(differs[dword]) {
+                                                SHIP_STATS[5].fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
                                     } else if shipped.is_some() {
                                         SHIP_STATS[2].fetch_add(1, Ordering::Relaxed);
                                     }
