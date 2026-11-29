@@ -2513,7 +2513,7 @@ struct Opened {
     in_frame: u8,
 }
 
-/// `VICTORY_GUARD_FRAME_HOT=<n>` (2 unless given; 0: off): a block a write
+/// `VICTORY_GUARD_FRAME_HOT=<n>` (0, off, unless given; 2 is the setting tried): a block a write
 /// fault opened `n` times in the current frame is left open until the next
 /// frame instead of made read-only again at each asking. It is told as
 /// written at every asking meanwhile (as a resting block always is), so
@@ -2522,9 +2522,11 @@ struct Opened {
 /// 2026-11-28 a frame had ~500 faults, 0.16 ms each, mostly on the title's
 /// threads, with ~20 refreshes a frame re-arming the same blocks. Unlike a
 /// longer [`rest`] for every block (measured worse) it rests only those.
+/// Measured neutral (2026-11-29, 2 against 0, twice each: 34.4/32.7 against
+/// 32.7/33.4 ms): off.
 fn frame_hot() -> u8 {
     static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_GUARD_FRAME_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *N.get_or_init(|| std::env::var("VICTORY_GUARD_FRAME_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// How long a block the title writes again soon after each time it is taken
