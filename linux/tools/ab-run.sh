@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # One measured run: launches the title with the given environment, waits for the
 # opening cutscene, measures ~150 s, stops, and prints the mean frame time and GPU load.
+# Uncapped by default (VICTORY_FRAME_INTERVAL_MS=0; pass VICTORY_FRAME_INTERVAL_MS= for the game's 30 fps cap).
 # usage: ab-run.sh <name> [VAR=value ...]
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"; HERE="${VICTORY_LINUX_WORK:-$(dirname "$REPO")}"; L="$HERE/logs"; mkdir -p "$L/shots"; name="$1"; shift
 pkill -x nvidia-smi 2>/dev/null; nohup "$REPO/linux/tools/mem-sample.sh" "$L/mem-$name.log" >/dev/null 2>&1 & mempid=$!
 nohup nvidia-smi dmon -s pucm -d 2 -o T > "$L/gpu-$name.log" 2>&1 &
-( cd "$HERE" && env AUTO_A=1 BUILD=release WINEDEBUG=err+all,fixme-all VICTORY_LOG=info "$@" "${LAUNCHER:-$REPO/linux/play.sh}" > "$L/$name.log" 2>&1 ) &
+( cd "$HERE" && env AUTO_A=1 VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS-0}" BUILD=release WINEDEBUG=err+all,fixme-all VICTORY_LOG=info "$@" "${LAUNCHER:-$REPO/linux/play.sh}" > "$L/$name.log" 2>&1 ) &
 until sed 's/\x1b\[[0-9;]*m//g' "$L/$name.log" 2>/dev/null | grep -aE 'INFO victory_gpu::host: [0-9.]+ fps' | tail -1 | grep -qE ' [0-9]{3,} draws/frame'; do
   sleep 3; grep -qaE 'unhandled exception|title exits' "$L/$name.log" 2>/dev/null && { echo "$name: ended before the cutscene"; exit 1; }
 done

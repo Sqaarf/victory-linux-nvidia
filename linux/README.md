@@ -89,6 +89,50 @@ Defaults worth knowing (`play.sh` sets them; export one to override):
 
 `/tmp` is often RAM (tmpfs): keep logs of long runs on disk.
 
+### Running `victory.exe` without `play.sh`
+
+`play.sh` exports about 40 tuned switches (lines `: "${VICTORY_...:=...}"`): a
+launcher of your own that calls `victory.exe run <game.exe> --execute` gets the
+code's defaults for everything it doesn't set. Copy those lines, or source
+`play.sh`'s block, to measure what the release runs. The windows of title memory
+read in place (`VICTORY_INPLACE=1`) are now on in the code too, not only in `play.sh`.
+
+- The frame line (fps, ms/frame, copies, draws) is an `info` message: run with
+  `VICTORY_LOG=info`. `play.sh` sets `warn`.
+- "GPU wait" in the frame line is the time the submitting thread spent blocked on
+  fences, not how busy the card is. `nvidia-smi`'s utilisation isn't it either;
+  the card's power and clock against its limit tell more.
+- Under Wine the title's process shows as `main` (`comm`). Find its PID by command
+  line: `ps -eo pid,comm,args | awk '/game_scarlett_master\.exe/ && !/awk/'`.
+- `victory shaders` lists containers with no vertex, pixel, compute or mesh program
+  (195 in this title) as "nothing to translate": expected, not failures.
+- `warm`: a pipeline the driver hangs or crashes on is written to
+  `victory-cache/pipelines/warm-bad.txt`, skipped, and left out at run time; the
+  warm goes on with the rest. One or two there is normal.
+- `host-pipelines.next`: a saved pipeline library that couldn't replace
+  `host-pipelines.bin` while the run had it open. The next start renames it over
+  `host-pipelines.bin`.
+
+### Measuring a change
+
+The frame time swings with the scene (1,500 to 11,000 draws a frame in this
+title), so a single fps reading compares nothing. What we do
+(`linux/tools/ab-run.sh`):
+
+1. **Same place every run.** Keep a save from the scene you measure and put it
+   back before each run (`victory-data/<title id>/saves`).
+2. **Warm cache.** Run `shaders` and `warm` after any change to the translator or
+   to switches that change translation, and keep the PC from sleeping during the
+   warm. A cold cache stalls on pipeline builds.
+3. **Uncapped:** `VICTORY_FRAME_INTERVAL_MS=0`, with `VICTORY_LOG=info`.
+4. **Wait for the scene, then measure a fixed time** (we use 150 s). Take the mean
+   ms/frame of the last 10 frame lines, and only lines over 500 draws.
+5. **Back to back, A then B, nothing else running:** no browser, no indexer (KDE's
+   `balooctl suspend`), no screen recorder or overlay. Repeat a result before
+   trusting a difference under ~1 ms.
+6. **Compare like with like.** Note draws/frame and copies MB with each result,
+   and compare runs whose draws and copied MB are close.
+
 ## Tools
 
 - `tools/perf-report.py <perf.data> <victory.exe> <run.log> [--comm title-main]`:

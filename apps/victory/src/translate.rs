@@ -442,13 +442,18 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    // Containers with no program a draw or dispatch runs (no vertex, pixel,
+    // compute or mesh stage): nothing to translate, not a failure.
+    let empty = |why: &str| why.contains("a container without a vertex, pixel, compute or mesh program");
+    let count = |pick: bool| failed.iter().filter(|(w, _)| empty(w) == pick).map(|(_, f)| f.0).sum::<usize>();
     println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
+        "{} shaders in the cache, {} do not translate, {} hold nothing to translate (no vertex, pixel, compute or mesh program: expected), {:.0} s",
         done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
+        count(false),
+        count(true),
         started.elapsed().as_secs_f64()
     );
-    for (why, (n, hash)) in failed {
+    for (why, (n, hash)) in failed.iter().filter(|(w, _)| !empty(w)) {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
