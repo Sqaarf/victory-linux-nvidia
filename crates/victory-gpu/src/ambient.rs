@@ -470,7 +470,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // NaN, Inf or negative channels scrubbed one by one, the valid ones kept
+    // (VIctory-NVIDIA 3e803d88, by Wiktorxd-1).
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Probe memory the program never wrote can hold any colour: magenta,
     // neon green or electric blue blocks (coastingVI's filter, filter > 0;
     // blue too with filter > 1.5). Taken as nothing; the estimate stands.
