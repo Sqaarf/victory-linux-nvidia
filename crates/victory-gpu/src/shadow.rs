@@ -3150,7 +3150,7 @@ impl Shadow {
         // writes and does not read (`VICTORY_WC_NO_BACK`, `crate::wc`): what
         // shaders write stays in the copy, and nothing is snapshotted,
         // compared, fetched or merged into title memory for it.
-        if crate::wc::may_leave(self.card.is_some(), self.len) && self.write_combined() {
+        if crate::wc::may_leave(self.card.is_some(), self.len) && (crate::wc::any_memory() || self.write_combined()) {
             self.written.store(true, Ordering::Relaxed);
             crate::wc::LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             crate::probe::note(crate::probe::Seen::LeftOnCard, address as usize, len as usize);

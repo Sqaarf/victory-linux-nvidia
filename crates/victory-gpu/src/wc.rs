@@ -22,7 +22,8 @@
 //! `VICTORY_WC_NO_BACK`: `1` (and unset: the default) leaves shader writes on
 //! the card in copies of write-combined memory that have a card side
 //! (foxhound's case); `2` in every copy of write-combined memory (the PC's
-//! memory too: untried); `0` off. `VICTORY_WC_NO_BACK_MIN_KB` (with it; 256
+//! memory too: untried); `3` in every copy with a card side, of any memory
+//! (an experiment); `0` off. `VICTORY_WC_NO_BACK_MIN_KB` (with it; 256
 //! unless set; foxhound's was 1024; 0 every size): only copies of at least
 //! that many KiB. Every GPU result the title reads back on the CPU is 64 KiB
 //! or less (Strauberry's census of the title's readbacks: 14 channels, 12 of
@@ -100,6 +101,7 @@ fn mode() -> u8 {
         let mode = match std::env::var("VICTORY_WC_NO_BACK").as_deref().map(str::trim) {
             Err(_) | Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
             _ => 0,
         };
         if mode > 0 {
@@ -107,7 +109,11 @@ fn mode() -> u8 {
                 mode,
                 min_kb = min_len() >> 10,
                 "VICTORY_WC_NO_BACK: what shaders write in copies of write-combined title memory stays on the card ({})",
-                if mode == 1 { "copies with a card side" } else { "every copy" }
+                match mode {
+                    1 => "copies with a card side",
+                    2 => "every copy",
+                    _ => "copies with a card side, of any title memory (not only write-combined)",
+                }
             );
         }
         mode
@@ -128,9 +134,17 @@ fn min_len() -> u64 {
 pub(crate) fn may_leave(card: bool, len: u64) -> bool {
     match mode() {
         0 => false,
-        1 if !card => false,
+        1 | 3 if !card => false,
         _ => len >= min_len(),
     }
+}
+
+/// `VICTORY_WC_NO_BACK=3` (an experiment after Strauberry's census, which
+/// found every GPU result the title reads back to be 64 KiB or less): what
+/// shaders write in any copy with a card side of at least the minimum size
+/// stays on the card, write-combined memory or not.
+pub(crate) fn any_memory() -> bool {
+    mode() == 3
 }
 
 /// Bytes declared written in copies of write-combined memory and left on
