@@ -23,6 +23,21 @@ struct Stamps {
     calibrated: (u64, u64),
 }
 
+/// The card's ticks, and the PC's counter as `crate::timeline::ticks` reads
+/// it at the same moment: the middle of two readings around the call. The
+/// PC's side the call gives back is not that counter under Wine (vkd3d-proton
+/// takes the host's clock): taken as it was, every submission fell before the
+/// recording (run tl-prep, 2026-11-29), and the report took every wait for
+/// the card as "the card was done, the wait not over yet".
+fn calibrate(queue: &ID3D12CommandQueue) -> windows::core::Result<(u64, u64)> {
+    let (mut card, mut pc) = (0, 0);
+    let before = crate::timeline::ticks();
+    // SAFETY: plain query.
+    unsafe { queue.GetClockCalibration(&mut card, &mut pc)? };
+    let after = crate::timeline::ticks();
+    Ok((card, before + (after - before) / 2))
+}
+
 // SAFETY: free-threaded objects, and a mapping only read.
 unsafe impl Send for Stamps {}
 // SAFETY: as above.
@@ -81,12 +96,11 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
     let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) else {
         return Vec::new();
     };
-    let (mut card, mut pc) = (0, 0);
+    let Ok((card, pc)) = calibrate(&host.queue) else {
+        return Vec::new();
+    };
     // SAFETY: plain queries; the mapping holds twice `MOST` tick counts.
     let (frequency, back) = unsafe {
-        if host.queue.GetClockCalibration(&mut card, &mut pc).is_err() {
-            return Vec::new();
-        }
         let frequency = host.queue.GetTimestampFrequency().unwrap_or(0);
         (frequency, std::slice::from_raw_parts(stamps.back as *const u64, 2 * MOST))
     };
@@ -96,7 +110,7 @@ fn times(taken: usize) -> Vec<(u64, u64)> {
     // By the two calibrations, the card's clock as it ran between them.
     let (card0, pc0) = stamps.calibrated;
     let rate = match card.saturating_sub(card0) {
-        0 => 1e7 / frequency as f64,
+        0 => crate::timeline::frequency() as f64 / frequency as f64,
         passed => pc.saturating_sub(pc0) as f64 / passed as f64,
     };
     let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
@@ -136,13 +150,11 @@ impl Host {
                 list.Close()?;
                 lists.push(list.cast()?);
             }
-            let (mut card, mut pc) = (0, 0);
-            self.queue.GetClockCalibration(&mut card, &mut pc)?;
             Ok(Stamps {
                 lists,
                 back: back as usize,
                 _kept: (allocator, heap, buffer),
-                calibrated: (card, pc),
+                calibrated: calibrate(&self.queue)?,
             })
         }
     }
