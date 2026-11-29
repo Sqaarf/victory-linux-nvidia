@@ -203,6 +203,7 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    watch_globals(image.base(), image.info().size_of_image as usize);
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -603,4 +604,65 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// `VICTORY_WATCH_GLOBALS=<va>[:<bytes>][,...]`: the title's globals at those
+/// addresses of its own build (as Ghidra shows them, image base 0x140000000;
+/// 1, 2, 4 or 8 bytes, 4 unless given) are read every 2 ms by a thread of
+/// their own, and once a second each one's last and largest value is logged.
+/// For checking at runtime what a look at the title's code suggests (a
+/// counter that should move, a flag that should be set). Reads only.
+fn watch_globals(base: usize, size: usize) {
+    const PREFERRED: usize = 0x1_4000_0000;
+    let Ok(spec) = std::env::var("VICTORY_WATCH_GLOBALS") else {
+        return;
+    };
+    let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+    let globals: Vec<(usize, usize, usize)> = spec
+        .split(',')
+        .filter_map(|item| {
+            let mut it = item.split(':');
+            let va = parse(it.next()?)?;
+            let bytes = it.next().and_then(|b| b.trim().parse().ok()).unwrap_or(4usize);
+            let rva = va.checked_sub(PREFERRED)?;
+            (matches!(bytes, 1 | 2 | 4 | 8) && rva + bytes <= size).then_some((va, base + rva, bytes))
+        })
+        .collect();
+    if globals.is_empty() {
+        println!("VICTORY_WATCH_GLOBALS: no address inside the title's image ({spec})");
+        return;
+    }
+    println!("watching {} title globals (VICTORY_WATCH_GLOBALS)", globals.len());
+    let _ = std::thread::Builder::new().name("victory-watch-globals".into()).spawn(move || {
+        let read = |at: usize, bytes: usize| -> u64 {
+            // SAFETY: inside the title's mapped image (checked against its
+            // size); a racy read of a value the title owns, only logged.
+            unsafe {
+                match bytes {
+                    1 => u64::from((at as *const u8).read_volatile()),
+                    2 => u64::from((at as *const u16).read_unaligned()),
+                    4 => u64::from((at as *const u32).read_unaligned()),
+                    _ => (at as *const u64).read_unaligned(),
+                }
+            }
+        };
+        let mut most = vec![0u64; globals.len()];
+        let mut since = std::time::Instant::now();
+        loop {
+            for (i, &(_, at, bytes)) in globals.iter().enumerate() {
+                most[i] = most[i].max(read(at, bytes));
+            }
+            if since.elapsed() >= std::time::Duration::from_secs(1) {
+                let line: Vec<String> = globals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(va, at, bytes))| format!("{va:#x}={:#x} (most {:#x})", read(at, bytes), most[i]))
+                    .collect();
+                println!("title globals: {}", line.join(", "));
+                most.iter_mut().for_each(|m| *m = 0);
+                since = std::time::Instant::now();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
 }
