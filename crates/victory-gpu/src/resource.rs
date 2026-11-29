@@ -1747,6 +1747,19 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// Whether textures may still be made, with the card past its line
+/// ([`room`] false), in places of the texture pool's partly filled blocks
+/// (`VICTORY_POOL_REUSE=0`: not, as before): at least 64 KiB free there.
+/// No more of the card's memory is taken. In the runs of 2026-11-29 the card
+/// had no room for new textures while 0.8-1.0 GB of its blocks lay free.
+/// From dakisback2/VIctory-Nvidia-Linux 85b0b11b.
+#[cfg(windows)]
+pub(crate) fn pool_reuse_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_REUSE").is_none_or(|v| v != "0"))
+        && crate::pool::texture_reusable_bytes() >= 64 << 10
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1963,7 +1976,7 @@ pub(crate) fn targets_presented(frame: u64) {
     SAID[1].store(kept, Relaxed);
     let mb = |b: u64| b >> 20;
     tracing::info!(
-        "the card's memory for textures: {} MB in use of a budget of {} MB (the system's count); kept for render targets not made yet {} MB ({:?}: targets hold {} MB now, {} MB at most; {} MB added after the budget was passed; VICTORY_CARD_ROOM_FOR_TARGETS_MB), {} MB for card copies of buffers, {} MB of texture blocks free; room for new textures: {}",
+        "the card's memory for textures: {} MB in use of a budget of {} MB (the system's count); kept for render targets not made yet {} MB ({:?}: targets hold {} MB now, {} MB at most; {} MB added after the budget was passed; VICTORY_CARD_ROOM_FOR_TARGETS_MB), {} MB for card copies of buffers, {} MB of texture blocks free ({} MB of it in partly filled blocks); room for new textures: {}; since the start, past the line: {} textures made in free places of the blocks, {} held back as finding none (VICTORY_POOL_REUSE)",
         mb(used),
         mb(budget),
         mb(kept),
@@ -1973,7 +1986,10 @@ pub(crate) fn targets_presented(frame: u64) {
         mb(TARGETS_GROWN.load(Relaxed)),
         mb(crate::shadow::card_room_kept()),
         mb(crate::pool::texture_room()),
-        if room(Some([budget, used, 0, 0])) { "yes" } else { "no" }
+        mb(crate::pool::texture_reusable_bytes()),
+        if room(Some([budget, used, 0, 0])) { "yes" } else { "no" },
+        crate::draw::REUSE_MADE.load(Relaxed),
+        crate::draw::REUSE_DEFERRED.load(Relaxed)
     );
 }
 
@@ -2743,6 +2759,12 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some(t);
+    }
+    // Reuse-only mode ([`crate::pool::with_reuse_only`]): nothing is made
+    // outside the pool's partly filled blocks; the caller holds it back.
+    if crate::pool::reuse_only() {
+        crate::pool::note_reuse_deferred();
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

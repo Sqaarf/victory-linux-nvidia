@@ -915,6 +915,10 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// Textures made past the line in free places of the pool's partly filled
+/// blocks, and those held back as finding none (`resource::pool_reuse_room`).
+pub(crate) static REUSE_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static REUSE_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -3006,6 +3010,10 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // Past the line, new textures may still take free places of the
+        // pool's partly filled blocks, which costs the card nothing
+        // ([`crate::resource::pool_reuse_room`]).
+        let mut reuse_only = !room && crate::resource::pool_reuse_room();
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3239,8 +3247,9 @@ impl State {
             // 179: 33,000 such findings), and the main character's face
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
-            // before.
-            if !room {
+            // before. (With places free in the pool's blocks a new one is
+            // tried there: `reuse_only`.)
+            if !room && !reuse_only {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -3274,6 +3283,18 @@ impl State {
                 served = false;
                 break;
             }
+            // Past the line, what this slot makes is held to the pool's
+            // partly filled blocks; a texture that finds no place there is
+            // held back as without room.
+            let _reuse = crate::pool::reuse_only_while(!room && reuse_only);
+            let _ = crate::pool::take_reuse_deferred();
+            let held_back = |host: &crate::descriptor::host::HostHeap, refused: &mut u32| {
+                *refused += 1;
+                if full_card_pass() {
+                    host.texture_slot_held(index, write, frame + most);
+                }
+                REUSE_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            };
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -3306,6 +3327,10 @@ impl State {
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            if crate::pool::take_reuse_deferred() {
+                held_back(host, &mut refused);
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3319,6 +3344,13 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if crate::pool::take_reuse_deferred() {
+                held_back(host, &mut refused);
+                continue;
+            }
+            if !room && reuse_only && texture.is_some() {
+                REUSE_MADE.fetch_add(1, Ordering::Relaxed);
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3486,9 +3518,10 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if (room || reuse_only) && since_asked >= 32 << 20 {
                 since_asked = 0;
                 room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                reuse_only = !room && crate::resource::pool_reuse_room();
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

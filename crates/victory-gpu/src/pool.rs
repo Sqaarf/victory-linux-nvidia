@@ -190,6 +190,17 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    /// Whether [`Ranges::take`] would find a place for `len` bytes at a
+    /// multiple of `align`.
+    fn fits(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size)
+    }
+
+    /// The free bytes.
+    fn bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
 }
 
 /// A part of a block.
@@ -342,6 +353,32 @@ impl<B: Clone> Pool<B> {
 
     /// Makes the pieces that rested long enough free, and returns empty
     /// blocks past [`SPARES`] so the caller can retire them after unlocking.
+    /// A piece of `len` bytes from a ripe block that is partly filled
+    /// already, the fullest that has room: no block is made, and no empty
+    /// block (which [`room`] may give back) is taken ([`reuse_only`]).
+    /// From dakisback2/VIctory-Nvidia-Linux 85b0b11b.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe, dropped: &mut Vec<B>) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > BLOCK / 2 {
+            return None;
+        }
+        dropped.extend(self.rested(now));
+        let i = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let b = b.as_ref()?;
+                (ripe.is(b) && !b.free.whole(BLOCK) && b.free.fits(len, align)).then_some((b.free.bytes(), i))
+            })
+            .min()?
+            .1;
+        let block = self.blocks[i].as_mut()?;
+        let start = block.free.take(len, align)?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
     fn rested(&mut self, now: u64) -> Vec<B> {
         self.reclaim(now, SPARES.load(Ordering::Relaxed), false)
     }
@@ -402,6 +439,72 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Free bytes in partly filled ripe texture blocks: room a texture can take
+/// without any more of the card's memory ([`with_reuse_only`]).
+pub(crate) fn texture_reusable_bytes() -> u64 {
+    if !on() {
+        return 0;
+    }
+    let ripe = Ripe::now();
+    let mut pool = lock(&TEXTURES);
+    let dropped = pool.rested(now());
+    let free = pool.blocks.iter().flatten().filter(|b| ripe.is(b) && !b.free.whole(BLOCK)).map(|b| b.free.bytes()).sum();
+    drop(pool);
+    for old in dropped {
+        crate::host::retire(old);
+    }
+    free
+}
+
+thread_local! {
+    /// [`with_reuse_only`] on this thread.
+    static REUSE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A texture asked for in that mode was not made (no partly filled block
+    /// had room, or it is not of the pool): [`take_reuse_deferred`].
+    static REUSE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with this thread's texture allocations, if `reuse_only`, held to
+/// partly filled blocks of the pool: no block, committed or reserved texture
+/// is made. For a card with no room left by its budget whose blocks still
+/// have free places (dakisback2/VIctory-Nvidia-Linux 85b0b11b: about 1 GB of
+/// texture blocks lay free while textures waited for room).
+pub(crate) fn with_reuse_only<R>(reuse_only: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REUSE_ONLY.set(self.0);
+        }
+    }
+    let _reset = Reset(REUSE_ONLY.replace(reuse_only));
+    f()
+}
+
+pub(crate) fn reuse_only() -> bool {
+    REUSE_ONLY.get()
+}
+
+/// [`with_reuse_only`] until the returned guard is dropped.
+pub(crate) fn reuse_only_while(on: bool) -> impl Drop {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REUSE_ONLY.set(self.0);
+        }
+    }
+    Reset(REUSE_ONLY.replace(on))
+}
+
+pub(crate) fn note_reuse_deferred() {
+    REUSE_DEFERRED.set(true);
+}
+
+/// Whether a texture asked for since the last call was not made in
+/// reuse-only mode; clears it.
+pub(crate) fn take_reuse_deferred() -> bool {
+    REUSE_DEFERRED.replace(false)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -566,7 +669,10 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let mut dropped = Vec::new();
-    let taken = lock(&TEXTURES).take_piece(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), &mut dropped, || {
+    let taken = if reuse_only() {
+        lock(&TEXTURES).take_existing(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), &mut dropped)
+    } else {
+        lock(&TEXTURES).take_piece(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), &mut dropped, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -586,7 +692,8 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    });
+    })
+    };
     for old in dropped {
         crate::host::retire(old);
     }
