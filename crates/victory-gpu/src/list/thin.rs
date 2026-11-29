@@ -327,8 +327,18 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let priority: Option<i32> = std::env::var("VICTORY_THIN_PRIORITY").ok().and_then(|v| v.trim().parse().ok()).map(|p: i32| p.clamp(-2, 2));
     for i in 0..threads {
         let worker = move || {
+            if let Some(p) = priority {
+                // SAFETY: adjusts only this worker thread's Windows scheduling priority.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        p,
+                    );
+                }
+            }
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
