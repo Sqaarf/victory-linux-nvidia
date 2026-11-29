@@ -667,9 +667,9 @@ fn watch_dump(base: usize, size: usize) {
             }
         }
         if chains.iter().any(|c| c.4) {
-            let [in_place, left, to_back, merged] = victory_hle::probe::take();
+            let [in_place, left, to_back, merged, fetched] = victory_hle::probe::take();
             println!(
-                "gpu side of the watched ranges (64 KiB from each end of chain), last second: shader writes declared {in_place} in place, {left} left on the card, {to_back} to copy back; merges into title memory {merged}"
+                "gpu side of the watched ranges (64 KiB from each end of chain), last second: shader writes declared {in_place} in place, {left} left on the card, {to_back} to copy back; pieces fetched for landing {fetched}; merges into title memory {merged}"
             );
             victory_hle::probe::set(probed);
         }

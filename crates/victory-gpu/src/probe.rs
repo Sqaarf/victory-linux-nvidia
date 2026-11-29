@@ -19,11 +19,14 @@ pub(crate) enum Seen {
     ToCopyBack = 2,
     /// What shaders wrote merged into title memory there (any path).
     Merged = 3,
+    /// A piece fetched from the card's copy and handed to the landing
+    /// threads (`crate::land`), changed bytes or not.
+    Fetched = 4,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
 static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The title ranges `[start, end)` to watch (empty: none).
 pub fn set(ranges: Vec<(usize, usize)>) {
@@ -45,7 +48,7 @@ pub(crate) fn note(what: Seen, start: usize, len: usize) {
 }
 
 /// The counts since the last call: in place, left on the card, to copy
-/// back, merged.
-pub fn take() -> [u64; 4] {
+/// back, merged, fetched for landing.
+pub fn take() -> [u64; 5] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }

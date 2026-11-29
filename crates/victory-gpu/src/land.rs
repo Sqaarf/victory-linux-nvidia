@@ -582,6 +582,7 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
+    crate::probe::note(crate::probe::Seen::Fetched, title, end);
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -675,6 +676,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    if dwords > 0 {
+        crate::probe::note(crate::probe::Seen::Merged, title, end);
+    }
     dwords * 4
 }
 
