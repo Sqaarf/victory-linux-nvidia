@@ -2507,6 +2507,24 @@ struct Guards {
 struct Opened {
     at: std::time::Instant,
     hot: u8,
+    /// The frame of the faults counted in `in_frame` ([`frame_hot`]).
+    frame: u64,
+    /// Write faults that opened the block in `frame`.
+    in_frame: u8,
+}
+
+/// `VICTORY_GUARD_FRAME_HOT=<n>` (2 unless given; 0: off): a block a write
+/// fault opened `n` times in the current frame is left open until the next
+/// frame instead of made read-only again at each asking. It is told as
+/// written at every asking meanwhile (as a resting block always is), so
+/// nothing is missed; what it saves is a fault and two protection changes per
+/// refresh of the blocks the title writes all frame long. In the timeline of
+/// 2026-11-28 a frame had ~500 faults, 0.16 ms each, mostly on the title's
+/// threads, with ~20 refreshes a frame re-arming the same blocks. Unlike a
+/// longer [`rest`] for every block (measured worse) it rests only those.
+fn frame_hot() -> u8 {
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_GUARD_FRAME_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// How long a block the title writes again soon after each time it is taken
@@ -2563,6 +2581,10 @@ impl Guards {
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         opened.get(&block).is_some_and(|o| {
+            let n = frame_hot();
+            if n > 0 && o.in_frame >= n && o.frame == crate::frame::current() {
+                return true;
+            }
             let elapsed = o.at.elapsed();
             let longer = o.rest(rest);
             if elapsed >= rest && elapsed < longer {
@@ -2594,7 +2616,12 @@ impl Guards {
             }
             _ => 0,
         };
-        opened.insert(block, Opened { at: now, hot });
+        let frame = crate::frame::current();
+        let in_frame = match opened.get(&block) {
+            Some(o) if o.frame == frame => o.in_frame.saturating_add(1),
+            _ => 1,
+        };
+        opened.insert(block, Opened { at: now, hot, frame, in_frame });
     }
 }
 
