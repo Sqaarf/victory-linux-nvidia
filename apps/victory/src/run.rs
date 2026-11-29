@@ -204,6 +204,7 @@ pub fn run(
         return Ok(());
     }
     watch_globals(image.base(), image.info().size_of_image as usize);
+    watch_dump(image.base(), image.info().size_of_image as usize);
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
@@ -604,6 +605,62 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+/// `VICTORY_WATCH_DUMP=<va>[>off...][:<bytes>][,...]`: from a title global at
+/// its Ghidra address (image base 0x140000000), each `>off` (hex) reads the
+/// pointer there and adds `off`; once a second the `bytes` (decimal, 64
+/// unless given, at most 512) found at the end are logged as u32 words, with
+/// the addresses the chain went through. The game's own data behind its
+/// pointers (a readback buffer, an object's fields), read without faulting.
+#[cfg(windows)]
+fn watch_dump(base: usize, size: usize) {
+    const PREFERRED: usize = 0x1_4000_0000;
+    let Ok(spec) = std::env::var("VICTORY_WATCH_DUMP") else {
+        return;
+    };
+    let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
+    let chains: Vec<(String, usize, Vec<usize>, usize)> = spec
+        .split(',')
+        .filter_map(|item| {
+            let (path, bytes) = item.split_once(':').unwrap_or((item, "64"));
+            let bytes = bytes.trim().parse::<usize>().ok()?.clamp(4, 512);
+            let mut steps = path.split('>');
+            let rva = parse(steps.next()?)?.checked_sub(PREFERRED)?;
+            let offs = steps.map(parse).collect::<Option<Vec<_>>>()?;
+            (rva + 8 <= size).then(|| (item.trim().to_owned(), base + rva, offs, bytes))
+        })
+        .collect();
+    if chains.is_empty() {
+        println!("VICTORY_WATCH_DUMP: nothing to follow ({spec})");
+        return;
+    }
+    println!("following {} pointer chains (VICTORY_WATCH_DUMP)", chains.len());
+    let _ = std::thread::Builder::new().name("victory-watch-dump".into()).spawn(move || loop {
+        for (name, start, offs, bytes) in &chains {
+            let mut at = *start;
+            let mut path = vec![format!("{at:#x}")];
+            let mut ok = true;
+            for off in offs {
+                let mut word = [0u8; 8];
+                if !victory_loader::read_own_memory(at, &mut word) {
+                    ok = false;
+                    break;
+                }
+                at = (usize::from_le_bytes(word)).wrapping_add(*off);
+                path.push(format!("{at:#x}"));
+            }
+            let mut buf = vec![0u8; *bytes];
+            if !ok || !victory_loader::read_own_memory(at, &mut buf) {
+                println!("title dump {name}: unreadable after {}", path.join(" > "));
+                continue;
+            }
+            let words: Vec<String> =
+                buf.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect();
+            println!("title dump {name}: [{}] {}", path.join(" > "), words.join(" "));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    });
 }
 
 /// `VICTORY_WATCH_GLOBALS=<va>[:<bytes>][,...]`: the title's globals at those

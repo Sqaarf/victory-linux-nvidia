@@ -70,3 +70,17 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+/// Copies `buf.len()` bytes from this process's address `at` without ever
+/// faulting: false when any of them cannot be read (unmapped, a guard page).
+/// For debugging aids that follow pointers the title owns.
+#[cfg(windows)]
+pub fn read_own_memory(at: usize, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let mut done = 0usize;
+    // SAFETY: the system copies with fault handling into a buffer we own.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut done)
+    };
+    ok != 0 && done == buf.len()
+}
