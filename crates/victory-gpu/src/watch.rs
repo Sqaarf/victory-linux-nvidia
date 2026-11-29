@@ -4336,7 +4336,7 @@ mod tests {
     }
 
     fn protection(at: usize) -> u32 {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION};
         // SAFETY: plain data the query fills in.
         unsafe {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
