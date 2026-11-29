@@ -10065,6 +10065,27 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// A ceiling on the card's memory budget the layer works to, in bytes
+/// (`VICTORY_VRAM_BUDGET_MB`; unset or 0: the system's budget as it is).
+/// Everything sized from the budget follows it: the texture queue, the card
+/// copies of the title's buffers, the room kept for render targets, the
+/// pools. For headroom beside other programs on the card, or to try what a
+/// smaller card would do. Never under 4096 MB: an idea from
+/// skornuta's low-memory preset (VIctory, Windows), where a 4.8 GB cap
+/// dropped to ~13 fps and 6.3 GB held.
+fn vram_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if mb == 0 {
+            return u64::MAX;
+        }
+        let mb = mb.max(4096);
+        tracing::info!("the card's memory budget is held at {mb} MB at most (VICTORY_VRAM_BUDGET_MB)");
+        mb << 20
+    })
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -10103,7 +10124,7 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([own.Budget.min(vram_cap()), own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
