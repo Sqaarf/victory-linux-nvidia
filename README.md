@@ -81,6 +81,8 @@ Measured one at a time against the run before (frame times are steady gameplay u
 
 | Change | Source | Effect |
 |---|---|---|
+| The UI laid out at the 4K it is authored for and scaled to the output, as Series S does (`VICTORY_UI_SCALE`, on for outputs other than 4K) | VIctory-NVIDIA 01e35e48 (Walking Sim Game) | menus and HUD no longer oversized at 1080p and 1440p |
+| NaN, Inf and negative channels scrubbed in the ambient raise; translator fixes (SCC on signed scalar add/sub, byte and halfword CBV loads, one interpolation mode per row, array LOD); small textures no longer stale each other | VIctory-NVIDIA (3e803d88, 9790ba0c, b8a10fc9, 5ed7ae5c, a30a2281, 71add4c9) | |
 | Probe colours left in memory the title never wrote are dropped (`VICTORY_AMBIENT_FILTER=2`, on; `0` turns it off) | [coastingVI](https://codeberg.org/erry/coasting)'s `is_garbage_probe` | **red, blue and purple foliage is green again** |
 | One select for the first lane of a wave64 program on 32-lane cards | pull request #2 by faycalbaklouti | 24-pixel amber bars on NVIDIA 595.x drivers |
 | Textures without levels on demand (`VICTORY_LEVELS_ON_DEMAND=0`) | upstream switch, turned off | unbacked tiled levels read zero under vkd3d-proton/NVIDIA: **black rooms, walls, clothes and NPC heads fixed** |
@@ -98,6 +100,9 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Change | Source |
 |---|---|
 | The title's hang handler logs and returns instead of faulting at `+0x23cf683` (`VICTORY_TITLE_WATCHDOG=1` keeps it) | this fork |
+| The title's 30-second frame watchdog (a thread that stores to address 0 after 30 s without a frame, `+0x2215c35`) waits on instead (`VICTORY_TITLE_WATCHDOG=1` keeps it) | this fork, from a tester's log |
+| The command queue's suspend and resume (`0xb8`/`0xc0`, called when the game is suspended, e.g. on losing focus) answered | this fork, from a tester's log |
+| A command list's write into a fence's value wakes the events waiting for it | VIctory-NVIDIA 85c425a9 |
 | No arena storm when the low address range is full; upload room reserved at start | VIctory-NVIDIA PR #88, e69e39c5 |
 | Mono convolutions in the audio DSP (phone calls, TVs, reverb; not yet verified here) | VIctory-NVIDIA PR #77 |
 | Copy range checks and late-write learning for card steps | [SlaktarnVI](https://github.com/Slaktarn700/SlaktarnVI) |
