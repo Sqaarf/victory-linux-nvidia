@@ -22,9 +22,13 @@
 //! `VICTORY_WC_NO_BACK`: `1` (and unset: the default) leaves shader writes on
 //! the card in copies of write-combined memory that have a card side
 //! (foxhound's case); `2` in every copy of write-combined memory (the PC's
-//! memory too: untried); `0` off. `VICTORY_WC_NO_BACK_MIN_KB` (with it; 1024
-//! unless set, foxhound's setting; 0 every size): only copies of at least
-//! that many KiB.
+//! memory too: untried); `0` off. `VICTORY_WC_NO_BACK_MIN_KB` (with it; 256
+//! unless set; foxhound's was 1024; 0 every size): only copies of at least
+//! that many KiB. Every GPU result the title reads back on the CPU is 64 KiB
+//! or less (Strauberry's census of the title's readbacks: 14 channels, 12 of
+//! them 256 bytes or less, the largest a ring of three 64 KiB records): at
+//! 256 KiB the fetch from the card halved (6.9 to 3.4 MB a frame) and the
+//! cutscenes kept their exposure (2026-11-29; 128 KiB looked right too).
 //!
 //! What it risks (foxhound's notes, and ours):
 //! - The title's CPU reading what shaders wrote there reads older bytes.
@@ -110,11 +114,11 @@ fn mode() -> u8 {
     })
 }
 
-/// `VICTORY_WC_NO_BACK_MIN_KB` in bytes (0: every size; unset: 1024 KiB).
+/// `VICTORY_WC_NO_BACK_MIN_KB` in bytes (0: every size; unset: 256 KiB).
 fn min_len() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024).saturating_mul(1024)
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256).saturating_mul(1024)
     })
 }
 
