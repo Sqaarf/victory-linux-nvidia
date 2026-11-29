@@ -282,22 +282,37 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// indirect counts. An NVIDIA card does too (Vulkan's
+/// `maxComputeWorkGroupCount[0]` is 2^31 - 1 there): at the 4K preset (2560x1440
+/// rendered) and 1440p rendered whole the lowest tiles were lost on ours
+/// (dakisback2/VIctory-Nvidia-Linux 72f8316, screen-probe tiles bright at the
+/// floor's edge). Other cards stay at 65,535.
+fn widest(wide: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    if wide && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+/// The adapter's PCI vendor, if it can be asked.
+fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// Whether `device` runs indirect dispatches wider than 65,535 groups (AMD, NVIDIA).
+fn wide_vendor(device: &ID3D12Device) -> bool {
+    matches!(vendor(device), Some(0x1002 | 0x10DE))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -331,7 +346,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     let root = root_signature(device, batched)?;
     let source = &format!(
         "#define WIDEST {}u\n#define REST {}\n#define BUDGET_SHIFT {}\n{source}",
-        widest(amd(device)),
+        widest(wide_vendor(device)),
         rest(),
         budget_shift()
     );
