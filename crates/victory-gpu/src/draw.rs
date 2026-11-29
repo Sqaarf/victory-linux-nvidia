@@ -564,6 +564,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The record hash of a table's slots (table, slot count) the first time
+    /// this list made it ([`table_key_memo`]).
+    table_hashes: std::collections::HashMap<(u64, u32), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -609,6 +612,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.table_hashes.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -4223,12 +4227,21 @@ impl State {
             }
             // The table and what its entries hold (record words).
             let key = {
-                let mut h = RecordHash::default();
-                for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
-                }
+                let hash_slots = || {
+                    let mut h = RecordHash::default();
+                    for k in 0..n {
+                        let at = table + u64::from(k) * 32;
+                        // SAFETY: a descriptor slot in title memory.
+                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    }
+                    h.0
+                };
+                let base = if table_key_memo() {
+                    *self.table_hashes.entry((table, n)).or_insert_with(hash_slots)
+                } else {
+                    hash_slots()
+                };
+                let mut h = RecordHash(base);
                 // Another table than the same slots made for a shader that
                 // reads them in the title's formats.
                 for &(s, at) in &plan.half {
@@ -5229,6 +5242,17 @@ fn ready_once() -> bool {
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
+/// Whether a table's slots are hashed once per list (`VICTORY_TABLE_KEY_MEMO`,
+/// on; `0`: at every draw, as before). The key of a table made afresh read
+/// every slot from title memory at every draw that used it (n up to the
+/// dynamic span): the hottest line of the list threads (12.5 % of their
+/// time, run 204). A table a pending list uses cannot change before the list
+/// runs (the console reads it then), so its first hash in the list stands.
+fn table_key_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_KEY_MEMO").is_none_or(|v| v != "0"))
+}
+
 #[derive(Default)]
 struct RecordHash(u64);
 
