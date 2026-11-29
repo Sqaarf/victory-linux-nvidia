@@ -23,17 +23,18 @@ donations buy nothing but time spent on the next fix.
 Measured in the opening prison scenes (Series X profile, 1080p output) on the test machine below.
 Every number is from a scripted run: launch, wait for the scene, measure 150 s.
 
-| | Start of the tuning (run 56) | Runs 85–90 | Runs 113–120 | Runs 138–157 (v0.1.2) | Now (runs 191–197) |
-|---|---|---|---|---|---|
-| Steady gameplay | ~128 ms a frame (7.8 fps) | ~51 ms (~19 fps) | ~43 ms (~23 fps) | ~41.5 ms (~24 fps) | **~33.6 ms (~29.7 fps)** |
-| GPU busy | | ~87–92 % | ~68 % | ~74–76 % | ~80 % |
-| Draws a frame | ~3,700 | ~4,000–4,800 | ~4,800 | ~4,100 | ~4,000–4,200 |
-| VRAM in use (of 12 GB) | | | | ~10.8–11.3 GB, peaks ~11.6 GB | ~11.1 GB, peak ~11.6 GB |
+| | Start of the tuning (run 56) | Runs 85–90 | Runs 113–120 | Runs 138–157 (v0.1.2) | Runs 191–197 (v0.1.3) | Now (2026-11-29) |
+|---|---|---|---|---|---|---|
+| Steady gameplay | ~128 ms a frame (7.8 fps) | ~51 ms (~19 fps) | ~43 ms (~23 fps) | ~41.5 ms (~24 fps) | ~33.6 ms (~29.7 fps) | **~31.9 ms (~31.3 fps)** |
+| GPU busy | | ~87–92 % | ~68 % | ~74–76 % | ~80 % | ~75 % |
+| Draws a frame | ~3,700 | ~4,000–4,800 | ~4,800 | ~4,100 | ~4,000–4,200 | ~3,900–4,100 |
+| VRAM in use (of 12 GB) | | | | ~10.8–11.3 GB, peaks ~11.6 GB | ~11.1 GB, peak ~11.6 GB | ~10.8 GB, peak ~11.6 GB |
 
 "Steady" is the mean of a run's last ten frame-rate lines; the first lines of a run include the heavy
 start of the cutscene. Runs since 153 start from the same prologue save every time.
 
-Past the prologue a tester drove the boat in the open water at **18–23 fps**.
+Past the prologue: the boat mission now plays at **29–30 fps** (dips to 25–27) on the test machine; the
+70 % city save runs at about 20–22 fps, where the CPU is the limit (see below).
 
 **Working:** boot, menus, cutscenes, gameplay in the first areas, lit interiors, faces with moving
 mouths, NPC heads and clothing, audio.
@@ -41,8 +42,10 @@ mouths, NPC heads and clothing, audio.
 **Known issues:** some interiors a little darker than on console (much better since the reflection fix); coloured speckles ("confetti") on the
 diner waitress's face in most runs (under investigation); graphical issues in the city after the prologue;
 controller vibration only in the main menu; some texture and lighting pop-in after camera cuts; no heat haze (left out
-for speed, see below). The frame is now limited by the thread that prepares and submits GPU work
-(~38 ms of work a frame); the GPU has headroom. 30 fps needs that thread ~8.5 ms faster.
+for speed, see below); near terrain (sand under the mangroves) missing up close in the boat mission; faint
+squares in some skies. What limits the frame depends on the scene: in the prologue cutscene the card's
+queue is busy ~98 % of the time; in the city the card waits ~12 ms a frame for the thread that prepares
+and submits GPU work, and the title's own threads wait for a free core. The CPU side is the current focus.
 
 **Test machine:** Arch Linux, KDE Plasma (Wayland), AMD Ryzen 5 7600X (12 threads), NVIDIA GeForce
 RTX 5070 12 GB, Wine-staging 11.22 with a patched wineserver, vkd3d-proton (master), DXVK's dxgi.
@@ -75,6 +78,9 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Shader writes in copies of write-combined title memory stay on the card (`VICTORY_WC_NO_BACK`, on; `0` turns it off) | [claude-enjoyer-6205-victory](https://github.com/claude-enjoyer-6205/claude-enjoyer-6205-victory) | copy-back 32 → 0.6 MB a frame; ~46 → ~41 ms in back-to-back runs |
 | Windows of title memory outside buffers read by the card in place (`VICTORY_INPLACE=1`, on) | upstream switch, turned on | ~39 → ~36.8 ms; buffers in place were measured too and lose (the card reads them over PCIe) |
 | Holes in title memory remembered per 64 KiB block for 1 s instead of asking Wine every time (`VICTORY_HOLE_CACHE_MS`, 1000; `0` turns it off) | this fork, from a community member's measurements | ~11,500 `VirtualQuery` calls a frame, each a page walk under Wine's memory lock: **37.1 → 33.6 ms** |
+| The keep-awake queue off (`VICTORY_CARD_AWAKE=0`; 500 sends a second to hold the card's clocks up) | idea from [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)'s launcher | **~3 ms a frame**: 35.6 → 32.8 and 38.8 → 35.8 ms in back-to-back pairs |
+| Write-combined copies of 256 KiB or more keep shader writes on the card (was 1 MiB) | this fork, from Strauberry's GPU→CPU readback census (every read-back is 64 KiB or less) | fetch from the card 6.9 → 3.4 MB a frame; frame time unchanged |
+| Textures past the card's memory line take free places in partly filled pool blocks (`VICTORY_POOL_REUSE`, on; `0` turns it off) | [dakisback2/VIctory-Nvidia-Linux](https://github.com/dakisback2/VIctory-Nvidia-Linux) 85b0b11b (its pool-hole reuse) | new textures no longer wait while ~1 GB of blocks lies free |
 | 19 fixes from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (translator: division with zero operands, wave64 lane bits in halves mode, scalar bounds; GPU: descriptor slots of split submissions, timestamp fences, alias pinning, texture formats 189–191; XMem page numbers) | VIctory-NVIDIA and its contributors | 41.2 → 39.9 ms with a fresh shader cache (run 170) |
 
 ### Picture
@@ -93,6 +99,8 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Reflections that miss take the ambient estimate, not the sky (`VICTORY_AMBIENT_SPECULAR=1`) | VIctory-NVIDIA 2db59d48; the miss program's depth found at its slot in this fork's translation (1, 96) | **glowing blue-white eyes fixed** |
 | A slot keeps showing its old texture until the new one has uploaded (`VICTORY_KEEP_SHOWN=2`) | upstream switch, raised | far less confetti on faces in the diner cutscene |
 | Decal defrag and the water's tiled light left out (above) | VIctory-NVIDIA | no decal smears; no dark blocks on open water (the water is a little darker and bluer instead) |
+| Interior reflections: reflection history, glass sky probes and indoor resolves clamped against the light around them, garbage probe colours dropped, softer ambient (`VICTORY_AMBIENT_REFLECT`, `VICTORY_REFLECT_SEE_THROUGH`, `VICTORY_AMBIENT_MOST`) | [polynux](https://git.grossebeut.eu/polynux/victory-linux-nvidia)'s fork, ports of coastingVI | cleanest indoor light so far; 35.3 → 34.3 ms |
+| Wide indirect dispatches on NVIDIA too, the lowest tiles kept at 4K and native 1440p | VIctory-NVIDIA | the title's wide tile lists run whole on NVIDIA at high resolutions |
 | The water light's tile lists take a slot a lane on 32-lane cards (`VICTORY_WATER_TILE_SLOTS=0` turns it off) | [victory-fork](https://github.com/fxceless/victory-fork) cd935520 (idea by xss3009) | the tiles that lost their light to the second host wave are lit: the cause of the dark blocks on open water, fixed in the translator |
 
 ### Stability
@@ -122,6 +130,13 @@ slower on NVIDIA), refused write-watch ranges remembered (`VICTORY_REFUSED_CACHE
 lock-free look at descriptor slots (`VICTORY_KEEP_QUICK=1`, neutral, one frozen run), and decoration
 bakes checking their sources first (`VICTORY_BAKE_SOURCES=1`, from foxhound via the same fork: the
 confetti stayed).
+
+Opt-in, for testing and development (off unless set): the card's compare also ships the pieces it
+finds changed, so copy-back skips its second wait for the card (`VICTORY_CARD_SHIP=1`; verified exact with
+`=2`; copy-back 4.9 → 1.1 ms a frame, frame time unchanged since that work is beside the submitting
+thread), the NaN guard on typed and image stores (`VICTORY_NAN_GUARD=1`), a VRAM budget cap
+(`VICTORY_VRAM_BUDGET_MB`), and probes that sample title memory by address (`VICTORY_WATCH_GLOBALS`,
+`VICTORY_WATCH_DUMP`). The diagnostics timeline now places the card's times correctly under Wine.
 
 ---
 
