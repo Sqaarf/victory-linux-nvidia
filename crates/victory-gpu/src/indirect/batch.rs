@@ -42,7 +42,10 @@ ByteAddressBuffer jobs : register(t4);
 RWStructuredBuffer<uint> dst_args : register(u0);
 // In words: 0 the budget, 1-4 diagnostics.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
+#ifndef BUDGET_SHIFT
+#define BUDGET_SHIFT 27
+#endif
+static const uint BUDGET = 1u << BUDGET_SHIFT;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
