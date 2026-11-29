@@ -2113,6 +2113,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// With [`ship_on`]: where the compare copies the pieces that differ.
+    ship: Option<Ship>,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -2123,6 +2125,63 @@ struct CardWork {
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
 // under the submission lock.
 unsafe impl Send for CardWork {}
+
+/// The compare's own copies of the pieces it finds differing
+/// (`VICTORY_CARD_SHIP`): with the relay, a landing fetched those pieces in a
+/// list of its own after the submission ran, and waited for the card a
+/// second time (15 such waits a frame, 2.7 to 3.5 ms of the relay's 5.4 ms
+/// landing, run wc3-65b, for 1.6 MB). Here the compare, which reads every
+/// byte of the piece anyway, writes the bytes of a piece that differs to PC
+/// memory at once, behind the submission's lists on the same queue: the
+/// landing finds them there when the submission is done. Pieces that do not
+/// fit in the ring are fetched as before.
+struct Ship {
+    /// A dword per result of `differs`: the offset in `ring` less the
+    /// piece's first offset in its copy, or `u32::MAX`. PC memory, mapped.
+    shipped: (ID3D12Resource, usize),
+    /// PC memory, mapped (buffer, mapping, bytes).
+    ring: (ID3D12Resource, usize, u64),
+    /// The bytes of `ring` given out (the card's memory).
+    taken: ID3D12Resource,
+    /// The next compare zeroes `taken` first: no plan is out.
+    restart: bool,
+}
+
+/// `VICTORY_CARD_SHIP`: 1 ships the pieces that differ in the compare
+/// ([`Ship`]); 2 ships them and fetches them as well, and counts pieces
+/// whose shipped bytes are not those fetched (a check, slower). Off by
+/// default; never with `VICTORY_FETCH_CHECK` (its hashes need the fetch).
+fn ship_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_SHIP").as_deref() {
+        Ok("1") if relay() && !torn::on() => 1,
+        Ok("2") if relay() && !torn::on() => 2,
+        _ => 0,
+    })
+}
+
+fn ship_on() -> bool {
+    ship_mode() != 0
+}
+
+/// The ring's size (`VICTORY_CARD_SHIP_MB`, 32 by default).
+fn ship_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_CARD_SHIP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(32);
+        mb.clamp(1, 1024) << 20
+    })
+}
+
+/// Since the last frame-rate line: pieces landed from the ring, their bytes,
+/// pieces fetched though they differed (the ring was full or they were not
+/// compared), landings that waited for no fetch, and (mode 2) pieces whose
+/// shipped bytes were not those fetched.
+static SHIP_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The bit of a piece's fetch offset that says its bytes are in the ring:
+/// the rest is their address.
+const SHIPPED: u64 = 1 << 63;
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
@@ -2139,24 +2198,36 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// 82 on the card (capture replay1, 405 of them), most of it waiting for
 /// those steps.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored); 3: `taken` is zeroed
+    uint ship;     // 0, or the bytes of `ring`: pieces that differ are copied there (`ship_on`)
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// With `ship`: a dword per result (beside `differs`), where in `ring` the
+// piece's bytes went, less the piece's first offset, or ~0 for nowhere.
+RWByteAddressBuffer shipped : register(u2);
+RWByteAddressBuffer ring : register(u3);
+// The bytes of `ring` given out since it last started (the card's memory).
+RWByteAddressBuffer taken : register(u4);
 groupshared uint4 parts[64];
+groupshared uint to;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (compare == 3u) {
+        if (id.x == 0u && thread == 0u) taken.Store(0u, 0u);
+        return;
+    }
     uint piece = first + id.x;
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
@@ -2200,22 +2271,45 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
-    if (thread != 0u) return;
-    h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
+    if (thread == 0u) {
+        to = 0xFFFFFFFFu;
+        h = parts[0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+        if (compare != 0u) {
+            // The flag, and above it 31 bits of the hash (`torn`).
+            uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+            bool differ = any(h != hashes.Load4(piece * 16u));
+            differs.Store(out_at + id.x * 4u, (folded << 1u) | (differ ? 1u : 0u));
+            // With the copy-back on its own thread: the next compare of the
+            // piece finds what is written from here on.
+            if (compare == 2u) hashes.Store4(piece * 16u, h);
+            if (ship != 0u) {
+                uint at_ring = 0xFFFFFFFFu;
+                if (differ) {
+                    uint got;
+                    taken.InterlockedAdd(0u, hi - lo, got);
+                    if (got + (hi - lo) <= ship) at_ring = got;
+                }
+                to = at_ring;
+                shipped.Store(out_at + id.x * 4u, at_ring == 0xFFFFFFFFu ? 0xFFFFFFFFu : at_ring - lo);
+            }
+        } else {
+            hashes.Store4(piece * 16u, h);
+        }
     }
-    if (compare != 0u) {
-        // The flag, and above it 31 bits of the hash (`torn`).
-        uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
-        differs.Store(out_at + id.x * 4u, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
-        // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
-    } else {
-        hashes.Store4(piece * 16u, h);
+    if (ship == 0u) return;
+    GroupMemoryBarrierWithGroupSync();
+    uint dest = to;
+    if (dest == 0xFFFFFFFFu) return;
+    // The bytes just hashed, as the compare saw them, to PC memory: no
+    // fetch, no wait for the card, for this piece.
+    [loop]
+    for (uint b = lo + thread * 16u; b < hi; b += 1024u) {
+        ring.Store4(dest + (b - lo), now.Load4(b));
     }
 }
 "#;
@@ -2233,15 +2327,15 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, ship: u32) {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, ship];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -2420,7 +2514,7 @@ mod compare_coalescing_tests {
                         pResource: std::mem::ManuallyDrop::new(None),
                     }) }, ..Default::default()
                 }]);
-                for run in &runs { card_pass(&list.list, &run.span, 65536, run.at, mode); }
+                for run in &runs { card_pass(&list.list, &run.span, 65536, run.at, mode, 0); }
                 list.list.ResourceBarrier(&[transition(&work.differs.0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.list.CopyBufferRegion(&readback, 0, &work.differs.0, 0, 4);
                 list.list.ResourceBarrier(&[transition(&work.differs.0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -2501,7 +2595,7 @@ mod compare_coalescing_tests {
                 list.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
                 list.list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                 list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                for run in runs { card_pass(&list.list, &run.span, SIZE, run.at, 1); }
+                for run in runs { card_pass(&list.list, &run.span, SIZE, run.at, 1, 0); }
                 list.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 list.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
                 list.list.Close().unwrap();
@@ -4106,6 +4200,20 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if ship_on() {
+            let t: Vec<f64> = SHIP_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "the card's compare ships per frame (VICTORY_CARD_SHIP={}): {:.1} pieces ({:.2} MB) {}, {:.1} differing \
+                 pieces fetched as before (ring full or not compared), {:.1} landings with no fetch at all{}",
+                ship_mode(),
+                t[0],
+                t[1] / 1048576.0,
+                if ship_mode() == 2 { "shipped and fetched as well" } else { "landed from the ring" },
+                t[2],
+                t[3],
+                if ship_mode() == 2 { format!(", {:.2} shipped pieces NOT what the fetch brought", t[4]) } else { String::new() },
+            );
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -4682,6 +4790,24 @@ impl Host {
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
+        let ship = if ship_on() {
+            let (shipped, shipped_data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+            name(&shipped, || "card compare: where pieces were shipped".into());
+            let size = ship_bytes();
+            let (ring, ring_data) = self.shared_buffer(size).ok_or_else(windows::core::Error::empty)?;
+            name(&ring, || "card compare: shipped pieces".into());
+            let taken = self.uav_buffer(65536).ok_or_else(windows::core::Error::empty)?;
+            name(&taken, || "card compare: ring taken".into());
+            tracing::info!(mb = size >> 20, check = ship_mode() == 2, "the card's compare ships the pieces that differ (VICTORY_CARD_SHIP)");
+            Some(Ship {
+                shipped: (shipped, shipped_data as usize),
+                ring: (ring, ring_data as usize, size),
+                taken,
+                restart: true,
+            })
+        } else {
+            None
+        };
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
         unsafe {
@@ -4706,6 +4832,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                ship,
                 taken: 0,
                 out: 0,
             })
@@ -4885,7 +5012,7 @@ impl Host {
                             left.push((before.clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                         }
                         for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                            card_pass(list, &run, size as u32, 0, 0, 0);
                         }
                     }
                     // Sharing the submission's call: back to the common
@@ -5008,6 +5135,36 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut ring = 0u32;
+                    match work.ship.as_mut() {
+                        Some(ship) => {
+                            list.SetComputeRootUnorderedAccessView(4, ship.shipped.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(5, ship.ring.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(6, ship.taken.GetGPUVirtualAddress());
+                            if ship.restart {
+                                let constants = [0u32, 0, 0, 0, 0, 3, 0];
+                                list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                                list.Dispatch(1, 1, 1);
+                                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(None),
+                                        }),
+                                    },
+                                }]);
+                                ship.restart = false;
+                            }
+                            ring = ship.ring.2 as u32;
+                        }
+                        None => {
+                            // Not read with `ship` 0; bound all the same.
+                            for i in 4..7 {
+                                list.SetComputeRootUnorderedAccessView(i, work.differs.0.GetGPUVirtualAddress());
+                            }
+                        }
+                    }
                     for r in &compare_runs {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
@@ -5016,7 +5173,7 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 }, ring);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -5067,6 +5224,9 @@ impl Host {
         // not read yet: the area starts again only when none is out.
         if !relay() || work.out == 0 {
             work.taken = 0;
+            if let Some(ship) = work.ship.as_mut() {
+                ship.restart = true;
+            }
         }
     }
 
@@ -5127,10 +5287,20 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
-        let differs = {
+        let (differs, ship) = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-            work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
+            (
+                work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize)),
+                work.as_ref().and_then(|work| Some((work.ship.as_ref()?.shipped.1, work.ship.as_ref()?.ring.1, work.ship.as_ref()?.ring.2))),
+            )
         };
+        // SAFETY: as `differs` below: the compares of these plans wrote
+        // their dwords, and the ring's bytes they give, before they ran.
+        let shipped = ship.zip(differs).map(|((at, ring, size), (_, dwords))| {
+            (unsafe { std::slice::from_raw_parts(at as *const u32, dwords) }, ring, size)
+        });
+        // Mode 2: pieces fetched as well, (offset in the fetch, ring address).
+        let mut checks: Vec<(u64, usize, usize)> = Vec::new();
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
@@ -5182,8 +5352,31 @@ impl Host {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
                             seen.insert((copy, lo, hi));
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
+                            // Shipped by the compare: only a piece it flagged
+                            // (its dword was written by this plan's compare).
+                            let dword = (r.at + p) as usize;
+                            let ring = shipped.and_then(|(at, ring, size)| {
+                                let flagged = r.compared && differs.get(dword).is_some_and(|&d| torn::flagged(d));
+                                let e = *at.get(dword)?;
+                                let start = e.wrapping_add(lo as u32) as u64;
+                                (flagged && e != u32::MAX && start + (hi - lo) as u64 <= size).then(|| ring + start as usize)
+                            });
+                            match ring {
+                                Some(ring) if ship_mode() == 1 => {
+                                    pieces.push((r.shadow.clone(), lo, hi, SHIPPED | ring as u64));
+                                    SHIP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                                    SHIP_STATS[1].fetch_add((hi - lo) as u64, Ordering::Relaxed);
+                                }
+                                _ => {
+                                    if let Some(ring) = ring {
+                                        checks.push((total, ring, hi - lo));
+                                    } else if shipped.is_some() {
+                                        SHIP_STATS[2].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    pieces.push((r.shadow.clone(), lo, hi, total));
+                                    total += (hi - lo) as u64;
+                                }
+                            }
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
@@ -5195,14 +5388,30 @@ impl Host {
             let keys: Vec<land::Piece> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)).collect();
             total = 0;
+            let mut moved: std::collections::HashMap<u64, (u64, usize)> = std::collections::HashMap::new();
             pieces = land::ordered(&keys)
                 .into_iter()
                 .map(|(i, title, len)| {
-                    let shadow = &pieces[i].0;
+                    let (shadow, was_lo, _, was_at) = &pieces[i];
                     let lo = title - shadow.span().0 as usize;
+                    if was_at & SHIPPED != 0 {
+                        // Its bytes stay where the compare put them.
+                        return (shadow.clone(), lo, lo + len, was_at + (lo - was_lo) as u64);
+                    }
                     let at = total;
                     total += len as u64;
+                    if lo == *was_lo {
+                        moved.insert(*was_at, (at, len));
+                    }
                     (shadow.clone(), lo, lo + len, at)
+                })
+                .collect();
+            // (A checked piece cut by the ordering is checked no more.)
+            checks = checks
+                .into_iter()
+                .filter_map(|(at, ring, len)| {
+                    let &(now, kept) = moved.get(&at)?;
+                    Some((now, ring, len.min(kept)))
                 })
                 .collect();
         }
@@ -5224,6 +5433,17 @@ impl Host {
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
+        if !pieces.is_empty() && pieces.iter().all(|p| p.3 & SHIPPED != 0) {
+            // Every piece is in the ring: no fetch, no wait.
+            SHIP_STATS[3].fetch_add(1, Ordering::Relaxed);
+            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            meanwhile();
+            self.relay_merge(&pieces, 0, after, None, fetch, 0);
+            return;
+        }
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
@@ -5262,7 +5482,9 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    if *at & SHIPPED == 0 {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5301,10 +5523,46 @@ impl Host {
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
             use crate::shadow::CARD_STATS;
-            CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+            CARD_STATS[3].fetch_add(pieces.iter().filter(|p| p.3 & SHIPPED == 0).count() as u64, Ordering::Relaxed);
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+        }
+        // Mode 2: what the compare shipped is what the fetch brought.
+        for &(at, ring, len) in &checks {
+            // SAFETY: both mappings hold `len` bytes there: the fetch ran,
+            // and the compare that shipped them ran before it.
+            let (a, b) = unsafe {
+                (
+                    std::slice::from_raw_parts((data + at as usize) as *const u8, len),
+                    std::slice::from_raw_parts(ring as *const u8, len),
+                )
+            };
+            SHIP_STATS[0].fetch_add(1, Ordering::Relaxed);
+            SHIP_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+            if a != b {
+                SHIP_STATS[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.relay_merge(&pieces, data, after, check.as_ref(), fetch, ahead);
+    }
+
+    /// The end of [`Host::relay_card_back`]: what shaders wrote in the
+    /// pieces goes into title memory, from the fetch's mapping `data` or, for
+    /// pieces marked [`SHIPPED`], from where the compare put them.
+    #[allow(clippy::too_many_arguments)]
+    fn relay_merge(
+        &self,
+        pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)],
+        data: usize,
+        after: u64,
+        check: Option<&torn::Check>,
+        fetch: &mut Option<RelayFetch>,
+        ahead: u64,
+    ) {
+        use crate::land;
+        fn source(data: usize, at: u64) -> usize {
+            if at & SHIPPED != 0 { (at & !SHIPPED) as usize } else { data + at as usize }
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
@@ -5316,7 +5574,7 @@ impl Host {
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
-                if let Some(check) = &check {
+                if let Some(check) = check {
                     for i in jobs[j].clone() {
                         // SAFETY: as below.
                         unsafe { check.look(i, data) };
@@ -5325,7 +5583,7 @@ impl Host {
                 let mut notes = land::Notes::default();
                 for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
                     let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, source(data, *at))).collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
@@ -5339,13 +5597,13 @@ impl Host {
         } else {
             let mut title = Vec::new();
             for (i, (shadow, lo, hi, at)) in pieces.iter().enumerate() {
-                if let Some(check) = &check {
+                if let Some(check) = check {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
                 }
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
-                let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
+                let gpu = unsafe { std::slice::from_raw_parts(source(data, *at) as *const u8, hi - lo) };
                 let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
                 shadow.walls_merged(gpu.len(), merged);
                 written += merged as u64;
@@ -5354,12 +5612,17 @@ impl Host {
         land::spent(land::stat::CARD, merging);
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
-            if let Some(check) = &check {
+            if let Some(check) = check {
                 check.done(&mut f.suspects);
             }
+            // (Shipped pieces hold what their compare saw, not what the
+            // card held when a fetch ran: not noted.)
             f.had.fetched(
                 ahead,
-                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
+                pieces
+                    .iter()
+                    .filter(|p| p.3 & SHIPPED == 0)
+                    .map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
         // Sends up to `after` are of no use to any later merge.
