@@ -9,7 +9,7 @@ pkill -x nvidia-smi 2>/dev/null; nohup "$REPO/linux/tools/mem-sample.sh" "$L/mem
 nohup nvidia-smi dmon -s pucm -d 2 -o T > "$L/gpu-$name.log" 2>&1 &
 ( cd "$HERE" && env AUTO_A=1 VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS-0}" BUILD=release WINEDEBUG=err+all,fixme-all VICTORY_LOG=info "$@" "${LAUNCHER:-$REPO/linux/play.sh}" > "$L/$name.log" 2>&1 ) &
 until sed 's/\x1b\[[0-9;]*m//g' "$L/$name.log" 2>/dev/null | grep -aE 'INFO victory_gpu::host: [0-9.]+ fps' | tail -1 | grep -qE ' [0-9]{3,} draws/frame'; do
-  sleep 3; grep -qaE 'unhandled exception|title exits' "$L/$name.log" 2>/dev/null && { echo "$name: ended before the cutscene"; exit 1; }
+  sleep 3; grep -qaE 'unhandled exception|title exits|Assertion .* failed|core dumped' "$L/$name.log" 2>/dev/null && { echo "$name: ended before the cutscene"; exit 1; }
 done
 start=$(date +%T)
 # Two screenshots mid-measurement (KDE spectacle; SHOT_CROP=WxH+X+Y crops to the game window) (logs/shots/<name>-1.png, -2.png) for a look at the picture.
