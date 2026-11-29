@@ -52,3 +52,64 @@ pub(crate) fn note(what: Seen, start: usize, len: usize) {
 pub fn take() -> [u64; 5] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
+
+/// How a copy into a watched range took its source.
+#[derive(Clone, Copy)]
+pub(crate) enum CopyFrom {
+    /// From the source's host copy, which shaders write (`HostList::place_copy`).
+    ShadersCopy = 0,
+    /// From title memory as the CPU holds it (`place_copy`, through scratch).
+    TitleMemory = 1,
+    /// By the card's own steps (`host::card_steps`), from a host copy.
+    CardSteps = 2,
+    /// Left to the submission (`HostList::defer_copy`).
+    AtSubmission = 3,
+}
+
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SOURCES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Declarations over the sources (`Shadow::writing`, any path), pieces of
+/// them fetched for landing.
+static AT_SOURCES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A copy of `len` bytes from `src` to `dst`: counted, and its source
+/// watched, if `dst` meets a watched range.
+pub(crate) fn note_copy(how: CopyFrom, dst: usize, src: usize, len: usize) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let end = dst.saturating_add(len.max(1));
+    let hit = RANGES.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|&(f, t)| dst < t && f < end);
+    if !hit {
+        return;
+    }
+    COPIES[how as usize].fetch_add(1, Ordering::Relaxed);
+    let mut sources = SOURCES.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !sources.contains(&(src, src + len)) && sources.len() < 16 {
+        sources.push((src, src + len));
+    }
+}
+
+/// `Shadow::writing` (0) or a landing fetch (1) over `[start, start + len)`:
+/// counted if it meets a copy source.
+#[inline]
+pub(crate) fn note_source(what: usize, start: usize, len: usize) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let end = start.saturating_add(len.max(1));
+    if SOURCES.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|&(f, t)| start < t && f < end) {
+        AT_SOURCES[what].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Since the last call: copies into the watched ranges by how they took
+/// their source (shaders' copy, title memory, card steps, at submission),
+/// the sources seen so far, and over them declarations and landing fetches.
+pub fn take_copies() -> ([u64; 4], Vec<(usize, usize)>, [u64; 2]) {
+    (
+        std::array::from_fn(|i| COPIES[i].swap(0, Ordering::Relaxed)),
+        SOURCES.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+        std::array::from_fn(|i| AT_SOURCES[i].swap(0, Ordering::Relaxed)),
+    )
+}

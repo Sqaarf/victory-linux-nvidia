@@ -671,6 +671,12 @@ fn watch_dump(base: usize, size: usize) {
             println!(
                 "gpu side of the watched ranges (64 KiB from each end of chain), last second: shader writes declared {in_place} in place, {left} left on the card, {to_back} to copy back; pieces fetched for landing {fetched}; merges into title memory {merged}"
             );
+            let ([shaders, title, steps, later], sources, [declared, fetched]) = victory_hle::probe::take_copies();
+            let sources: Vec<String> = sources.iter().map(|(f, t)| format!("{f:#x}+{:#x}", t - f)).collect();
+            println!(
+                "copies into the watched ranges, last second: {shaders} from the source's shader-written copy, {title} from title memory, {steps} by card steps, {later} at submission; sources [{}]: declared written {declared}, fetched for landing {fetched}",
+                sources.join(" ")
+            );
             victory_hle::probe::set(probed);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));

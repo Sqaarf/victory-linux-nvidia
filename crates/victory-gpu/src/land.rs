@@ -583,6 +583,7 @@ unsafe fn piece_at(
         return 0;
     };
     crate::probe::note(crate::probe::Seen::Fetched, title, end);
+    crate::probe::note_source(1, title, end);
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does

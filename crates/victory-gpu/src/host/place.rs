@@ -206,6 +206,12 @@ impl HostList {
             return false;
         };
         let own = shaders_own(src, len);
+        crate::probe::note_copy(
+            if own.is_some() { crate::probe::CopyFrom::ShadersCopy } else { crate::probe::CopyFrom::TitleMemory },
+            dst,
+            src,
+            len,
+        );
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {

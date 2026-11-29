@@ -985,6 +985,7 @@ impl Host {
         let mut copied = Vec::new();
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
+                crate::probe::note_copy(crate::probe::CopyFrom::CardSteps, *dst, op.from.1, op.len);
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
                 copied.push((to.clone(), *dst, *dst + op.len));
             }

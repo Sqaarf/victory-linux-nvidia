@@ -3194,6 +3194,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        crate::probe::note_source(0, address, len);
         if self.place.is_some() {
             return;
         }
