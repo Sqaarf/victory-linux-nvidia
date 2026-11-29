@@ -44,7 +44,58 @@ pub(crate) fn note(what: Seen, start: usize, len: usize) {
     let ranges = RANGES.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if ranges.iter().any(|&(from, to)| start < to && from < end) {
         COUNTS[what as usize].fetch_add(1, Ordering::Relaxed);
+        if matches!(what, Seen::InPlace | Seen::LeftOnCard | Seen::ToCopyBack) {
+            drop(ranges);
+            CURRENT.with(|c| {
+                let (pipeline, name) = &*c.borrow();
+                let mut writers = WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let w = writers.entry(*pipeline).or_insert_with(|| (name.clone(), [0; 3]));
+                w.1[0] += 1;
+            });
+        }
     }
+}
+
+thread_local! {
+    /// The pipeline being bound on this thread, and its name.
+    static CURRENT: std::cell::RefCell<(usize, String)> = const { std::cell::RefCell::new((0, String::new())) };
+}
+
+/// Pipelines that declared writes over a watched range: name, and since
+/// the last call how many declarations, runs and drops.
+static WRITERS: std::sync::Mutex<std::collections::BTreeMap<usize, (String, [u64; 3])>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `pipeline` (named `name`) is being bound on this thread.
+#[inline]
+pub(crate) fn binding(pipeline: usize, name: &str) {
+    if ON.load(Ordering::Relaxed) {
+        CURRENT.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.0 != pipeline {
+                *c = (pipeline, name.to_owned());
+            }
+        });
+    }
+}
+
+/// A dispatch or execution of `pipeline` was recorded (`ran`) or dropped
+/// after its binding: counted if it declared writes over a watched range.
+#[inline]
+pub(crate) fn outcome(pipeline: usize, ran: bool) {
+    if ON.load(Ordering::Relaxed) {
+        let mut writers = WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(w) = writers.get_mut(&pipeline) {
+            w.1[if ran { 1 } else { 2 }] += 1;
+        }
+    }
+}
+
+/// The writers since the last call: pipeline, name, declarations, runs,
+/// drops (the counts are cleared, the writers kept).
+pub fn take_writers() -> Vec<(usize, String, [u64; 3])> {
+    let mut writers = WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    writers.iter_mut().map(|(p, (name, n))| (*p, name.clone(), std::mem::take(n))).collect()
 }
 
 /// The counts since the last call: in place, left on the card, to copy

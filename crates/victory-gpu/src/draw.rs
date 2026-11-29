@@ -1769,6 +1769,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _span_all = crate::timeline::span("bind");
+        crate::probe::binding(self.pipeline, &p.name);
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         {
@@ -3614,6 +3615,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
+            crate::probe::outcome(self.pipeline, false);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -3650,6 +3652,7 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::probe::outcome(self.pipeline, true);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -4907,6 +4910,7 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
+        crate::probe::outcome(self.pipeline, ran);
         // Where the reflection program's executions go (the eye stand-in).
         #[cfg(feature = "diagnostics")]
         {

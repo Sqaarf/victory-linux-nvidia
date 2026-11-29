@@ -677,6 +677,9 @@ fn watch_dump(base: usize, size: usize) {
                 "copies into the watched ranges, last second: {shaders} from the source's shader-written copy, {title} from title memory, {steps} by card steps, {later} at submission; sources [{}]: declared written {declared}, fetched for landing {fetched}",
                 sources.join(" ")
             );
+            for (pipeline, name, [declared, ran, dropped]) in victory_hle::probe::take_writers() {
+                println!("  writer {pipeline:#x} {name}: declared {declared}, dispatches or executions recorded {ran}, dropped after binding {dropped}");
+            }
             victory_hle::probe::set(probed);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
