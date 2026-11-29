@@ -3709,17 +3709,39 @@ impl State {
             };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
+        if role == Role::ReflectedIn {
+            let found = crate::ambient::REFLECTIONS_IN.iter().find_map(|&slot| {
+                entry(ResourceType::Uav, slot).filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 42 | 26)
+                })
+            });
+            let Some((of, image)) = found else {
+                once!(program = %p.name, "no stand-in for VICTORY_AMBIENT_REFLECT_IN: matching UAV not found");
+                return false;
+            };
+            let run_role = if of.Format.0 == 42 { Role::ReflectedIn } else { Role::ReflectedAlpha };
+            return crate::ambient::after(list, run_role, &Views {
+                image,
+                depth: image,
+                size: [of.Width as u32, of.Height],
+                slices: u32::from(of.DepthOrArraySize),
+                depth_size: [of.Width as u32, of.Height],
+            });
+        }
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Reflected => crate::ambient::REFLECTIONS,
+            Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
+            Role::ReflectedIn => unreachable!(),
         };
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
             Role::Miss => entry(ResourceType::Srv, MISS_DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -3740,7 +3762,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflected) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.

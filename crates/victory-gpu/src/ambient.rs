@@ -66,6 +66,34 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Clamps opaque temporal reflection history (`CS_UpdateHistory`).
+    Reflected,
+    /// Clamps see-through/glass sky-probe reflections (`CS_DeferredFallbacksAlpha_SkyProbe`).
+    ReflectedAlpha,
+    /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
+    /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glass/tables/eyes).
+    ReflectedIn,
+}
+
+fn reflect_in() -> &'static [String] {
+    static SET: OnceLock<Vec<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let text = std::env::var("VICTORY_AMBIENT_REFLECT_IN").unwrap_or_default();
+        let names: Vec<String> = text
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !names.is_empty() && reflect_cap() > 0.0 && set() != Set::Off {
+            tracing::info!(
+                cap = reflect_cap(),
+                count = names.len(),
+                "named reflection resolves clamped (VICTORY_AMBIENT_REFLECT_IN)"
+            );
+        }
+        names
+    })
 }
 
 /// The program's part in this, by its name in the container.
@@ -79,6 +107,12 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
+        Some(Role::ReflectedAlpha)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflected)
+    } else if reflect_in().iter().any(|name| has(name.as_bytes())) {
+        Some(Role::ReflectedIn)
     } else {
         None
     }
@@ -110,6 +144,10 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (1, 96);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Reflection history / sky-probe / indoor resolve UAV slots (coastingVI).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+pub(crate) const REFLECTIONS_ALPHA: (u8, u32) = (1, 48);
+pub(crate) const REFLECTIONS_IN: [(u8, u32); 4] = [(1, 128), (1, 136), (1, 40), (1, 48)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -175,6 +213,22 @@ fn air() -> f32 {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
+}
+
+/// Cap multiplier for reflection history / sky-probe / indoor reflection resolves
+/// (`VICTORY_AMBIENT_REFLECT`; unset or 0: off).
+fn reflect_cap() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_REFLECT").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
+}
+
+/// Whether glass/alpha sky-probe reflections are clamped (`VICTORY_REFLECT_SEE_THROUGH=1`).
+fn reflect_see_through() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_REFLECT_SEE_THROUGH").is_some_and(|v| v != "0"))
 }
 
 /// The most of what the title's program left that counts, as a multiple of
@@ -390,15 +444,24 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // Cap specular firefly bursts from bright sun/lamp glints (coastingVI).
+    float f_luma = dot(found, LUMA);
+    if (f_luma > 16.0) found *= 16.0 / f_luma;
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (filter > 0.5) {
+        bool bad = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02)
+            || (was.g > 1.8 * max(was.r, was.b) && was.g > 0.05)
+            || (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02);
+        if (bad) was = 0.0;
+    }
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -412,6 +475,56 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+bool is_garbage_probe(float3 c) {
+    if (filter <= 0.5) return false;
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
+    if (c.g > 1.8 * max(c.r, c.b) && c.g > 0.05) return true;
+    if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return true;
+    return false;
+}
+
+#ifdef HOLD
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float3 c = unpack(light[at.xy]);
+    c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+    if (is_garbage_probe(c)) c = 0.0;
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    if (cmax > 6.0 * cap && cmin < 0.05 * cmax) c = 0.0;
+    float has = max(dot(c, LUMA), 0.0);
+    light[at.xy] = pack(c / (1.0 + has / cap));
+}
+#endif
+
+#ifdef HOLDF
+RWTexture2D<float3> reflected_f : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_f(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected_f.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float cap = max(air * dot(cells[CELLS].rgb, LUMA), 1e-6);
+    float3 c = reflected_f[at.xy];
+    c = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+    if (is_garbage_probe(c)) c = 0.0;
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    if (cmax > 6.0 * cap && cmin < 0.05 * cmax) c = 0.0;
+    float has = max(dot(c, LUMA), 0.0);
+    reflected_f[at.xy] = c / (1.0 + has / cap);
+}
+#endif
+
+#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -508,6 +621,8 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    hold: ID3D12PipelineState,
+    hold_f: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -552,6 +667,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let hold = pipeline("HOLD", s!("hold"))?;
+    let hold_f = pipeline("HOLDF", s!("hold_f"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -562,6 +679,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        hold,
+        hold_f,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -716,10 +835,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if matches!(role, Role::Reflected | Role::ReflectedIn) && (constant > 0.0 || reflect_cap() == 0.0) {
+        return false;
+    }
+    if role == Role::ReflectedAlpha && (constant > 0.0 || reflect_cap() == 0.0 || !reflect_see_through()) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 5 {
+        if *said < 10 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
@@ -736,7 +861,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = most().to_bits();
-    words[10] = air().to_bits();
+    words[10] = match role {
+        Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => reflect_cap(),
+        _ => air(),
+    }
+    .to_bits();
     words[11] = filter().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -762,6 +891,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Reflected | Role::ReflectedIn => run(&pass.hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::ReflectedAlpha => run(&pass.hold_f, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
