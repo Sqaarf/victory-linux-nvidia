@@ -97,6 +97,12 @@ case "${RESOLUTION:-}" in
   4k|4K|2160p) : "${VICTORY_OUTPUT:=3840x2160}" ;;
 esac
 : "${VICTORY_OUTPUT:=1920x1080}"
+# Frame rate: FPS=30 (the game's own cap, the default: the steadiest pacing), 60, or unlimited
+# (VICTORY_FRAME_INTERVAL_MS=33.333 / 16.667 / 0). Game time follows real time when uncapped.
+case "${FPS:-}" in
+  60) : "${VICTORY_FRAME_INTERVAL_MS:=16.667}" ;;
+  unlimited|0|off) : "${VICTORY_FRAME_INTERVAL_MS:=0}" ;;
+esac
 # Render size: the title renders at 2/3 of the output and upscales it (1280x720 for 1080p).
 # RENDER=native renders at the output size itself (VICTORY_RENDER_SCALE=1.0; 0.5 to 1.0 accepted).
 [[ "${RENDER:-}" == native ]] && : "${VICTORY_RENDER_SCALE:=1.0}"
@@ -155,7 +161,7 @@ if [[ "${1:-}" == warm || "${1:-}" == shaders ]]; then
   exec wine "$EXE" "$@"
 fi
 TITLE="$VICTORY_GAME_DIR\\game_scarlett_master.exe"
-echo "Output ${VICTORY_OUTPUT}, render scale ${VICTORY_RENDER_SCALE:-2/3, the game default} (${CONSOLE:-series-x}); change with RESOLUTION=720p|1080p|1440p|4k and RENDER=native." >&2
+echo "Output ${VICTORY_OUTPUT}, render scale ${VICTORY_RENDER_SCALE:-2/3, the game default}, frame interval ${VICTORY_FRAME_INTERVAL_MS:-30 fps, the game default} (${CONSOLE:-series-x}); change with RESOLUTION=720p|1080p|1440p|4k, RENDER=native and FPS=30|60|unlimited." >&2
 echo "If the game still runs at 4K, look for 'resolution: ... Differs' below: another build of the game than 1.0.2.1." >&2
 # PERF=1: under `perf record` (user space with call chains) into $WORK/perf-<time>.data;
 # with kernel.yama.ptrace_scope=1 perf profiles only what it starts itself.

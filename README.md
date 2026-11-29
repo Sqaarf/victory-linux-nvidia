@@ -152,7 +152,8 @@ first. `CONSOLE=series-s` selects the Series S profile.
 **Resolution:** the Series X profile's native output is 4K; `linux/play.sh` sets 1080p by default
 (`VICTORY_OUTPUT=1920x1080`) and the game renders at 2/3 of it (1280x720) and upscales. Pick another
 output with `RESOLUTION=720p|1080p|1440p|4k`, and `RENDER=native` to render at the full output size
-(`VICTORY_RENDER_SCALE=1.0`). The launcher prints both at start. If the game still runs at 4K, the
+(`VICTORY_RENDER_SCALE=1.0`). `FPS=60|unlimited` lifts the game's 30 fps cap (`VICTORY_FRAME_INTERVAL_MS`; game time
+follows real time). The launcher prints all three at start. If the game still runs at 4K, the
 terminal shows `resolution: ... Differs`: the dump is another build than 1.0.2.1 and the size patch is
 not applied.
 

@@ -65,7 +65,9 @@ and upscales it. Change either one when you start it:
     RESOLUTION=1440p ./start.sh      (720p, 1080p, 1440p or 4k)
     RENDER=native ./start.sh         (renders at the full output size: sharper,
                                       slower)
-The terminal says which output and render scale are in use at launch. If the
+The game is capped at 30 fps like on console; FPS=60 or FPS=unlimited lifts it:
+    FPS=unlimited ./start.sh
+The terminal says which output, render scale and frame rate are in use at launch. If the
 game still runs at 4K, look in the terminal for a line starting with
 "resolution:" that ends in "Differs": your dump is another build of the game
 than 1.0.2.1, and the size patch is not applied to it.
