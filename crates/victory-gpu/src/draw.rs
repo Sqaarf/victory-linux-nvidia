@@ -5744,7 +5744,7 @@ mod shared_table_tests {
         let reserved = h.dynamic_capacity() - 130;
         let first = h.dynamic(reserved).unwrap();
         struct Reservation<'a>(&'a crate::descriptor::host::HostHeap, u32, u32);
-        impl Drop for Reservation<'_> { fn drop(&mut self) { self.0.release(self.1, self.2); } }
+        impl Drop for Reservation<'_> { fn drop(&mut self) { self.0.release(self.0.id(), self.1, self.2); } }
         let _reservation = Reservation(h, first, reserved);
         #[repr(C, align(256))]
         struct Constants([u32; 64]);
