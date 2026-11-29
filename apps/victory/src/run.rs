@@ -680,6 +680,12 @@ fn watch_dump(base: usize, size: usize) {
             for (pipeline, name, [declared, ran, dropped]) in victory_hle::probe::take_writers() {
                 println!("  writer {pipeline:#x} {name}: declared {declared}, dispatches or executions recorded {ran}, dropped after binding {dropped}");
             }
+            static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10 == 9 {
+                for (unordered, at, len) in victory_hle::probe::writer_views() {
+                    println!("  writer view {} {at:#x}+{len:#x}", if unordered { "uav" } else { "srv" });
+                }
+            }
             victory_hle::probe::set(probed);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));

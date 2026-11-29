@@ -76,7 +76,34 @@ pub(crate) fn binding(pipeline: usize, name: &str) {
                 *c = (pipeline, name.to_owned());
             }
         });
+        let writer = WRITERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&pipeline);
+        BINDING_WRITER.with(|w| w.set(writer));
     }
+}
+
+thread_local! {
+    /// Whether the pipeline being bound on this thread is a known writer.
+    static BINDING_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Buffer views the writers bind: unordered, title address, bytes.
+static WRITER_VIEWS: std::sync::Mutex<Vec<(bool, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// A buffer view bound for the pipeline being bound: kept if that is a
+/// writer.
+#[inline]
+pub(crate) fn note_view(unordered: bool, address: usize, len: usize) {
+    if ON.load(Ordering::Relaxed) && BINDING_WRITER.with(std::cell::Cell::get) {
+        let mut views = WRITER_VIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !views.contains(&(unordered, address, len)) && views.len() < 96 {
+            views.push((unordered, address, len));
+        }
+    }
+}
+
+/// The buffer views the writers bound so far.
+pub fn writer_views() -> Vec<(bool, usize, usize)> {
+    WRITER_VIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// A dispatch or execution of `pipeline` was recorded (`ran`) or dropped
