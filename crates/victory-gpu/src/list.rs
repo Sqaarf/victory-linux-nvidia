@@ -1532,22 +1532,23 @@ extern "system" fn resolve_queries(
 }
 
 /// Logs each place in the title that resolves queries, once per place and
-/// kind: the return addresses (three frames) and where the results land, so
+/// kind: the return addresses (16 frames) and where the results land, so
 /// the code that reads the faked results can be found in the title.
 #[inline(never)]
 fn note_query_site(kind: u32, count: u32, at: usize) {
     use std::collections::HashSet;
     use std::sync::Mutex;
     static SEEN: Mutex<Option<HashSet<(usize, u32)>>> = Mutex::new(None);
-    let mut frames = [std::ptr::null_mut(); 3];
+    let mut frames = [std::ptr::null_mut(); 16];
     #[cfg(windows)]
-    // SAFETY: room for three frames; skips this function.
+    // SAFETY: room for 16 frames; skips this function.
     let n = unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 3, frames.as_mut_ptr(), std::ptr::null_mut())
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 16, frames.as_mut_ptr(), std::ptr::null_mut())
     } as usize;
     #[cfg(not(windows))]
     let n = 0;
-    let site = frames[1] as usize;
+    // The whole path: the title's calls come through layers of ours.
+    let site = frames[..n].iter().fold(0usize, |h, &f| h.rotate_left(7) ^ f as usize);
     let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.get_or_insert_with(HashSet::new).insert((site, kind)) {
         let path: Vec<String> = frames[..n].iter().map(|f| format!("{f:?}")).collect();
