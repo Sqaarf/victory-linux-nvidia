@@ -841,13 +841,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::ReflectedAlpha && (constant > 0.0 || reflect_cap() == 0.0 || !reflect_see_through()) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 10 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    static SAID_MASK: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << (role as u8);
+    if SAID_MASK.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);

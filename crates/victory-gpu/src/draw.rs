@@ -5156,17 +5156,16 @@ impl State {
         } else {
             self.drew(Some(p));
         }
-        // The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`); the
-        // execution above is already recorded on this branch.
+        // The indirect light and reflection stand-ins after indirect compute
+        // dispatches (`crate::ambient`: `Miss`, `Reflected`, `ReflectedAlpha`,
+        // `ReflectedIn`, etc.).
         if kind == DISPATCH
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
+            && self.ambient(list, p, role)
         {
-            if self.ambient(list, p, role) {
-                self.host_pipeline = 0;
-                self.host_roots[1] = 0;
-            }
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
