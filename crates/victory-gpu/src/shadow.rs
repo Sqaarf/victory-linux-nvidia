@@ -3143,6 +3143,7 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            crate::probe::note(crate::probe::Seen::InPlace, address as usize, len as usize);
             return;
         }
         // A copy of write-combined title memory, which the title's CPU
@@ -3152,10 +3153,12 @@ impl Shadow {
         if crate::wc::may_leave(self.card.is_some(), self.len) && self.write_combined() {
             self.written.store(true, Ordering::Relaxed);
             crate::wc::LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            crate::probe::note(crate::probe::Seen::LeftOnCard, address as usize, len as usize);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        crate::probe::note(crate::probe::Seen::ToCopyBack, address as usize, len as usize);
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -3311,6 +3314,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        crate::probe::note(crate::probe::Seen::Merged, address, len);
         if self.place.is_some() {
             return 0;
         }
@@ -4464,6 +4468,7 @@ impl Shadow {
     /// sends it up before the next submission. `title` is scratch memory.
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        crate::probe::note(crate::probe::Seen::Merged, self.start as usize + at, gpu.len());
         let start = self.start as usize;
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
@@ -4526,6 +4531,7 @@ impl Shadow {
     /// `title` is scratch memory. Returns the bytes written to title
     /// memory.
     pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        crate::probe::note(crate::probe::Seen::Merged, self.start as usize + at, gpu.len());
         let start = self.start as usize;
         let Some(card) = &self.card else {
             return 0;

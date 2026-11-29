@@ -611,7 +611,9 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 /// its Ghidra address (image base 0x140000000), each `>off` (hex) reads the
 /// pointer there and adds `off`; once a second the `bytes` (decimal, 64
 /// unless given, at most 512) found at the end are logged as u32 words, with
-/// the addresses the chain went through. The game's own data behind its
+/// the addresses the chain went through. An item ending in `!` also has the
+/// GPU side watch the 64 KiB from where the chain ends
+/// (`victory_gpu::probe`): shader writes declared there and merges. The game's own data behind its
 /// pointers (a readback buffer, an object's fields), read without faulting.
 #[cfg(windows)]
 fn watch_dump(base: usize, size: usize) {
@@ -620,15 +622,16 @@ fn watch_dump(base: usize, size: usize) {
         return;
     };
     let parse = |t: &str| usize::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok();
-    let chains: Vec<(String, usize, Vec<usize>, usize)> = spec
+    let chains: Vec<(String, usize, Vec<usize>, usize, bool)> = spec
         .split(',')
         .filter_map(|item| {
+            let (item, probe) = item.trim().strip_suffix('!').map_or((item, false), |i| (i, true));
             let (path, bytes) = item.split_once(':').unwrap_or((item, "64"));
             let bytes = bytes.trim().parse::<usize>().ok()?.clamp(4, 512);
             let mut steps = path.split('>');
             let rva = parse(steps.next()?)?.checked_sub(PREFERRED)?;
             let offs = steps.map(parse).collect::<Option<Vec<_>>>()?;
-            (rva + 8 <= size).then(|| (item.trim().to_owned(), base + rva, offs, bytes))
+            (rva + 8 <= size).then(|| (item.trim().to_owned(), base + rva, offs, bytes, probe))
         })
         .collect();
     if chains.is_empty() {
@@ -637,7 +640,8 @@ fn watch_dump(base: usize, size: usize) {
     }
     println!("following {} pointer chains (VICTORY_WATCH_DUMP)", chains.len());
     let _ = std::thread::Builder::new().name("victory-watch-dump".into()).spawn(move || loop {
-        for (name, start, offs, bytes) in &chains {
+        let mut probed = Vec::new();
+        for (name, start, offs, bytes, probe) in &chains {
             let mut at = *start;
             let mut path = vec![format!("{at:#x}")];
             let mut ok = true;
@@ -658,6 +662,16 @@ fn watch_dump(base: usize, size: usize) {
             let words: Vec<String> =
                 buf.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect();
             println!("title dump {name}: [{}] {}", path.join(" > "), words.join(" "));
+            if *probe {
+                probed.push((at, at + 0x1_0000));
+            }
+        }
+        if chains.iter().any(|c| c.4) {
+            let [in_place, left, to_back, merged] = victory_hle::probe::take();
+            println!(
+                "gpu side of the watched ranges (64 KiB from each end of chain), last second: shader writes declared {in_place} in place, {left} left on the card, {to_back} to copy back; merges into title memory {merged}"
+            );
+            victory_hle::probe::set(probed);
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     });
