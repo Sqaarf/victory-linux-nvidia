@@ -144,6 +144,63 @@ pub const POOL_CHECK: Site = Site {
     bytes: &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc], // cmp rax, 1FFFFFh ; jbe +1 ; int3
 };
 
+/// The legacy UI flag (+0xa9438f4, byte), which makes the title lay its UI out
+/// on the 3840x2160 its menus are authored for and scale it onto a smaller
+/// output: its console preset sets it on Series S (right at 1080p) and leaves
+/// it 0 on Series X, whose output is always 4K. With another output size on
+/// Series X the menus and HUD were laid out on the smaller stage with their
+/// 4K-sized content (too large, overlapping). The preset's load, `mov al,
+/// [rdi+1e8h]`, becomes `mov al, 1`. (VIctory-NVIDIA 01e35e48, its 1440p
+/// output; issues #98, #301 there.)
+pub const UI_PRESET: Site = Site {
+    at: 0x1e0fb69,
+    what: "the console preset's legacy UI flag",
+    bytes: &[0x8a, 0x87, 0xe8, 0x01, 0x00, 0x00],
+};
+
+/// The settings update storing the legacy UI flag again: `mov [rsi+13ch],
+/// r8b` becomes `mov byte [rsi+13ch], 1`.
+pub const UI_FLAG_STORE: Site = Site {
+    at: 0x26192f9,
+    what: "the settings' legacy UI flag store",
+    bytes: &[0x44, 0x88, 0x86, 0x3c, 0x01, 0x00, 0x00],
+};
+
+/// The UI memory pool in the UI setup +0x247ad10: `mov ecx, 4000000h` (64 MB,
+/// the Series X value beside Series S's 82 MB). With the legacy UI flag it
+/// holds two 3840x2160 legacy UI surfaces and two targets of the output's
+/// size, which 64 MB has no room for.
+pub const UI_POOL: Site = Site {
+    at: 0x247ad4a,
+    what: "the UI memory pool",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04],
+};
+
+/// `VICTORY_UI_SCALE=0`: the UI laid out at the output's size, as before.
+pub fn ui_scaled() -> bool {
+    std::env::var_os("VICTORY_UI_SCALE").is_none_or(|v| v != "0")
+}
+
+/// Bytes of a 32-bit surface in 64 KiB tiles of 128x128 texels.
+fn tiled_surface(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * (64 << 10)
+}
+
+/// The UI pool for an output of `width` x `height` with the legacy UI flag:
+/// two 3840x2160 legacy surfaces and two output targets, rounded to 2 MiB
+/// (1920x1080: 0x5200000, Series S's own; 2560x1440: 0x5e00000).
+pub fn ui_pool_size(width: u32, height: u32) -> u32 {
+    let bytes = (2 * tiled_surface(3840, 2160) + 2 * tiled_surface(width, height)).next_multiple_of(2 << 20);
+    u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
+/// What goes at [`UI_POOL`].
+pub fn ui_pool_code(width: u32, height: u32) -> Vec<u8> {
+    let mut c = vec![0xb9];
+    c.extend_from_slice(&ui_pool_size(width, height).to_le_bytes());
+    c
+}
+
 /// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
 pub fn pool_check_code() -> Vec<u8> {
     let mut c = POOL_CHECK.bytes[..8].to_vec();
@@ -326,6 +383,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            if ui_scaled() {
+                asked.push((&UI_PRESET, vec![0xb0, 0x01, 0x90, 0x90, 0x90, 0x90], "set".to_owned()));
+                asked.push((&UI_FLAG_STORE, vec![0xc6, 0x86, 0x3c, 0x01, 0x00, 0x00, 0x01], "set".to_owned()));
+                asked.push((&UI_POOL, ui_pool_code(w, h), format!("{:#x}", ui_pool_size(w, h))));
+            }
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -356,6 +418,13 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ui_pool_fits_the_legacy_surfaces() {
+        assert_eq!(ui_pool_size(1920, 1080), 0x5200000, "Series S's own pool at 1080p");
+        assert_eq!(ui_pool_size(2560, 1440), 0x5e00000, "VIctory-NVIDIA's at 1440p");
+        assert_eq!(ui_pool_code(1920, 1080), [0xb9, 0x00, 0x00, 0x20, 0x05]);
+    }
 
     #[test]
     fn switches_parse() {
