@@ -1458,7 +1458,7 @@ mod repeats {
 }
 
 /// Decoded results of requests from files, kept to be copied again
-/// (`KLBF_DSTORAGE_CACHE_MB`; unless given 1536, or a sixteenth of the PC's
+/// (`KLBF_DSTORAGE_CACHE_MB`; unless given 512, or a thirty-second of the PC's
 /// memory if that is less; 0: none). From kroeeee-eeee's Linux fork.
 mod decoded {
     use std::collections::HashMap;
@@ -1508,7 +1508,7 @@ mod decoded {
 
     /// The default budget in MB for a PC with `total_mb` of memory.
     pub(super) fn default_mb(total_mb: u64) -> usize {
-        if total_mb == 0 { 1536 } else { (total_mb / 16).min(1536) as usize }
+        if total_mb == 0 { 512 } else { (total_mb / 32).min(512) as usize }
     }
 
     fn budget() -> usize {
@@ -1570,9 +1570,9 @@ mod decoded {
         c.put(k(2), &[3; 4], 16); // rolls again: k(0), never hit, is gone
         assert!(c.get(&k(0), 16).is_none());
         assert!(c.get(&k(1), 16).is_some() && c.get(&k(2), 16).is_some());
-        assert_eq!(default_mb(16 * 1024), 1024);
-        assert_eq!(default_mb(64 * 1024), 1536);
-        assert_eq!(default_mb(0), 1536);
+        assert_eq!(default_mb(8 * 1024), 256);
+        assert_eq!(default_mb(64 * 1024), 512);
+        assert_eq!(default_mb(0), 512);
     }
 
     /// Hits and decodes, a line every 10 s.

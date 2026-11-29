@@ -49,11 +49,11 @@ export VICTORY_CACHE_DIR="$(winpath "$WORK/victory-cache")"
 export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 
 # Defaults from Play-VIctory.cmd (its NVIDIA-safe set); export one to override it.
-: "${VICTORY_AMBIENT_AIR:=1.5}" "${VICTORY_TEXTURE_NO_WAIT:=1}" "${VICTORY_RELAY:=2}"
+: "${VICTORY_AMBIENT_AIR:=1.0}" "${VICTORY_TEXTURE_NO_WAIT:=1}" "${VICTORY_RELAY:=2}"
 : "${VICTORY_WIDE_BACK:=1}" "${VICTORY_CARD_REHASH_RUNS:=1}" "${VICTORY_JOIN_COPIES:=1}"
 : "${VICTORY_INDIRECT_WINDOW:=1}" "${VICTORY_RELAY_COPY:=1}" "${VICTORY_CARD_STEPS:=2}"
 : "${VICTORY_INDIRECT_BATCH:=2}" "${VICTORY_MAP_THREADS:=1}" "${VICTORY_CARD_AWAKE:=1}"
-: "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_AMBIENT:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
+: "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_AMBIENT:=0.8}" "${VICTORY_TEXTURE_GUARD:=1}"
 : "${VICTORY_JOIN_PARTS:=0}" "${VICTORY_PORT_CONSTANTS:=1}" "${VICTORY_INPLACE:=1}"
 : "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=1}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
 : "${VICTORY_CARD_BUFFERS_MIN_KB:=64}" "${VICTORY_LOG:=warn}"
@@ -113,7 +113,13 @@ esac
 # interiors lit far better than the title's own traced light with the builder on, and faster.
 # Ray walks end at the root without structures (VICTORY_BVH_MISS, part of the translation:
 # warm with it), and reflections that miss take the estimate, not the sky's light (blue eyes).
-: "${VICTORY_BVH_BUILDER:=0}" "${VICTORY_BVH_MISS:=1}" "${VICTORY_AMBIENT_SPECULAR:=1}"
+: "${VICTORY_BVH_BUILDER:=0}" "${VICTORY_BVH_MISS:=1}" "${VICTORY_AMBIENT_SPECULAR:=0.8,0.0}"
+# Interiors (from polynux's fork, ports of coastingVI): reflection history, glass sky probes and the
+# named indoor resolves clamped against the light around them, and garbage probe colours dropped;
+# with the softer ambient above (AIR 1.0, AMBIENT 0.8, MOST 2.2). Cleanest indoor light so far
+# (A/B 2026-11-28: 34.3 ms against 35.3).
+: "${VICTORY_AMBIENT_MOST:=2.2}" "${VICTORY_AMBIENT_REFLECT:=1}" "${VICTORY_REFLECT_SEE_THROUGH:=1}"
+: "${VICTORY_AMBIENT_REFLECT_IN:=CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha}"
 # Hair and skinning passes: upstream skips them by name, and its list holds passes
 # characters need (CS_PreSkinSim and others). Stray strand lines remain.
 # List calls only written down on the title's threads and translated by ours
