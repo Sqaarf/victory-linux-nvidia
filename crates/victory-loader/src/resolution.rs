@@ -316,6 +316,31 @@ pub const WATCHDOG: Site = Site {
     bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
 };
 
+/// The title's frame watchdog, the thread at +0x2215a60: it sleeps a second
+/// at a time (`Sleep(1000)`), counts down from 30 (`mov ebp, 1Eh`, set at the
+/// start and again whenever a frame has come) and, at 0, calls an optional
+/// hook and stores to address 0 (+0x2215c35, then `int3`). Thirty seconds
+/// without a frame end the game: a tester's run with a cold pipeline cache
+/// and a long stall ended there twice (title+0x2215c35, "write 0x0").
+/// Both counts become 0x7fffffff: a stall that ends lets the game go on (as
+/// [`WATCHDOG`]'s hang handler is taken out); a lost card is still reported
+/// by the host. `VICTORY_TITLE_WATCHDOG=1`: the title's 30 s kept.
+pub const FRAME_WATCHDOG: Site = Site {
+    at: 0x2215acc,
+    what: "the title's frame watchdog's 30 s",
+    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+};
+
+/// [`FRAME_WATCHDOG`]'s count set again after a frame came.
+pub const FRAME_WATCHDOG_AGAIN: Site = Site {
+    at: 0x2215bfd,
+    what: "the title's frame watchdog's 30 s, set again",
+    bytes: &[0xbd, 0x1e, 0x00, 0x00, 0x00], // mov ebp, 1Eh
+};
+
+/// What goes at [`FRAME_WATCHDOG`] and [`FRAME_WATCHDOG_AGAIN`]: `mov ebp, 7FFFFFFFh`.
+pub const FRAME_WATCHDOG_CODE: [u8; 5] = [0xbd, 0xff, 0xff, 0xff, 0x7f];
+
 /// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
 pub const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
 
@@ -401,6 +426,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if !title_watchdog_kept() {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
+        asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
+        asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
