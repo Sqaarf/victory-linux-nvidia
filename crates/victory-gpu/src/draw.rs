@@ -5242,15 +5242,16 @@ fn ready_once() -> bool {
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The
 /// standard library's took 3 % of the recording threads' time.)
-/// Whether a table's slots are hashed once per list (`VICTORY_TABLE_KEY_MEMO`,
-/// on; `0`: at every draw, as before). The key of a table made afresh read
+/// Whether a table's slots are hashed once per list (`VICTORY_TABLE_KEY_MEMO=1`;
+/// off by default: at every draw, as before; neutral, runs 205/206: 34.2 against
+/// 34.0 ms: the list threads are not what the frame waits for). The key of a table made afresh read
 /// every slot from title memory at every draw that used it (n up to the
 /// dynamic span): the hottest line of the list threads (12.5 % of their
 /// time, run 204). A table a pending list uses cannot change before the list
 /// runs (the console reads it then), so its first hash in the list stands.
 fn table_key_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_KEY_MEMO").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_KEY_MEMO").is_some_and(|v| v == "1"))
 }
 
 #[derive(Default)]
