@@ -1506,6 +1506,7 @@ extern "system" fn resolve_queries(
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    note_query_site(kind, count, data as usize + offset as usize);
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -1527,6 +1528,30 @@ extern "system" fn resolve_queries(
             let what = if piece == 0 { what } else { Written::Value(0) };
             defer_write(this, at as u64, what, 8);
         }
+    }
+}
+
+/// Logs each place in the title that resolves queries, once per place and
+/// kind: the return addresses (three frames) and where the results land, so
+/// the code that reads the faked results can be found in the title.
+#[inline(never)]
+fn note_query_site(kind: u32, count: u32, at: usize) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(usize, u32)>>> = Mutex::new(None);
+    let mut frames = [std::ptr::null_mut(); 3];
+    #[cfg(windows)]
+    // SAFETY: room for three frames; skips this function.
+    let n = unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 3, frames.as_mut_ptr(), std::ptr::null_mut())
+    } as usize;
+    #[cfg(not(windows))]
+    let n = 0;
+    let site = frames[1] as usize;
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.get_or_insert_with(HashSet::new).insert((site, kind)) {
+        let path: Vec<String> = frames[..n].iter().map(|f| format!("{f:?}")).collect();
+        tracing::info!("queries resolved: kind {kind}, {count} at {at:#x}, called from {}", path.join(" < "));
     }
 }
 
