@@ -68,7 +68,9 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    if execute {
+    // `VICTORY_PREPARE=0`: start without preparing the known pipelines first
+    // (they are made at first use instead, with stalls).
+    if execute && std::env::var_os("VICTORY_PREPARE").is_none_or(|v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
     let image = if let Some(preset) = fsr {

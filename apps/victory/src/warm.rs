@@ -147,6 +147,12 @@ pub fn run(
             if native.is_none() {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
+            // One this host refuses (on NVIDIA, a program that needs 64-lane waves
+            // or did not translate for 32): left as the bad ones are, not asked for
+            // again at every start.
+            if !there && native.is_some() {
+                let _ = writeln!(lock(&bad_out), "{} no host pipeline", keys[n]);
+            }
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
