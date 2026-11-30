@@ -6,6 +6,10 @@ console shares it, so nothing is copied back and forth every frame.
 
 No game files in here. Bring your own dump.
 
+On NVIDIA (RTX 4070 tested, driver 590 or later, resizable BAR on), a Vulkan
+layer gives the same unified memory on NVIDIA's own driver; `setup.sh` builds
+it in place of Mesa. See [nvidia/README.md](nvidia/README.md).
+
 ## Status (2026-11-27)
 
 About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
