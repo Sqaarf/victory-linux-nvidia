@@ -111,6 +111,15 @@ step_mesa() {
   logged mesa meson install -C "$b"
 }
 
+step_layer() {
+  local out=$deps/um-layer src=$root/nvidia/um-layer
+  mkdir -p "$out"
+  echo "building the unified memory layer"
+  logged um-layer cc -shared -fPIC -O2 -g -Wall -fvisibility=hidden \
+    -I"$deps/vkd3d/khronos/Vulkan-Headers/include" -o "$out/libvictory_um.so" "$src/um_layer.c" -lpthread
+  sed "s|@LIBRARY@|$out/libvictory_um.so|" "$src/VkLayer_victory_unified_memory.json" > "$out/VkLayer_victory_unified_memory.json"
+}
+
 step_vkd3d() {
   source_of vkd3d "${VKD3D[@]}"
   local b=$deps/vkd3d/build c_args=()
@@ -208,10 +217,16 @@ step_fsr4() {
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
 step_tools
-if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
+if (( $# == 0 )); then
+  if [ "$VICTORY_GPU" = nvidia ]; then
+    set -- sdk dlls vkd3d layer wine prefix victory
+  else
+    set -- sdk dlls mesa vkd3d wine prefix victory
+  fi
+fi
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4]..."; exit 1;;
   esac
 done

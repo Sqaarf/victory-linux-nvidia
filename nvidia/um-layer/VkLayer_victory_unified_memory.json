@@ -1,0 +1,18 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_VICTORY_unified_memory",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "VIctory xmem: title memory shown to NVIDIA's driver at the title's addresses",
+        "functions": {
+            "vkGetInstanceProcAddr": "victory_um_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "victory_um_GetDeviceProcAddr"
+        },
+        "disable_environment": {
+            "VICTORY_UM_LAYER_DISABLE": "1"
+        }
+    }
+}

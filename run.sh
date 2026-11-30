@@ -15,7 +15,8 @@ if [ -z "${EXE:-}" ]; then
 else
   exe="$EXE"
 fi
-if [ ! -f "$exe" ] || [ ! -f "$VK_DRIVER_FILES" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
+if [ "$VICTORY_GPU" = nvidia ]; then driver=$VICTORY_UM_LAYER/libvictory_um.so; else driver=$VK_DRIVER_FILES; fi
+if [ ! -f "$exe" ] || [ ! -f "$driver" ]; then echo "not built yet: run $root/setup.sh"; exit 1; fi
 for dev in /sys/bus/pci/devices/*; do
   if [ "$(cat "$dev/vendor")" = 0x1002 ] && [[ $(cat "$dev/class") = 0x03* ]]; then
     echo on | sudo -n tee "$dev/power/control" >/dev/null 2>&1

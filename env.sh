@@ -5,7 +5,31 @@ export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
-export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+# The card: AMD runs the RADV setup.sh builds; NVIDIA runs its own driver with
+# nvidia/um-layer giving the same unified memory. VICTORY_GPU=amd|nvidia picks.
+if [ -z "${VICTORY_GPU:-}" ]; then
+  VICTORY_GPU=amd
+  for dev in /sys/bus/pci/devices/*; do
+    [[ $(cat "$dev/class" 2>/dev/null) = 0x03* ]] || continue
+    case "$(cat "$dev/vendor" 2>/dev/null)" in
+      0x1002) VICTORY_GPU=amd; break;;
+      0x10de) VICTORY_GPU=nvidia;;
+    esac
+  done
+fi
+export VICTORY_GPU
+if [ "$VICTORY_GPU" = nvidia ]; then
+  for icd in /usr/share/vulkan/icd.d/nvidia_icd.json /etc/vulkan/icd.d/nvidia_icd.json /usr/share/vulkan/icd.d/nvidia_icd.x86_64.json; do
+    if [ -f "$icd" ]; then export VK_DRIVER_FILES=$icd; break; fi
+  done
+  # DXVK's dxgi reports an NVIDIA card as AMD by default; VIctory picks its paths by the real one.
+  export DXVK_CONFIG="dxgi.hideNvidiaGpu = False${DXVK_CONFIG:+; $DXVK_CONFIG}"
+  export VICTORY_UM_LAYER=$root/deps/um-layer
+  export VK_LAYER_PATH=$VICTORY_UM_LAYER${VK_LAYER_PATH:+:$VK_LAYER_PATH}
+  export VK_INSTANCE_LAYERS=VK_LAYER_VICTORY_unified_memory${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}
+else
+  export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+fi
 export MESA_SHADER_CACHE_DIR=$state/mesa-cache
 export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
 

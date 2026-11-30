@@ -236,6 +236,26 @@ static LIVE_VRAM: AtomicU64 = AtomicU64::new(0);
 const CARD_KEPT_FOR_HOST: u64 = 12 << 30;
 const CARD_FOR_TITLE_AT_LEAST: u64 = 1 << 30;
 
+/// The card's memory left to the host's own resources (render targets,
+/// textures): `VICTORY_UM_CARD_KEEP_MB`, or 12 GiB (sized for 16 GB AMD
+/// cards); on NVIDIA, whose cards that run this have 12 GB, half of it.
+fn card_kept_for_host(vendor: u32, reached: u64) -> u64 {
+    std::env::var("VICTORY_UM_CARD_KEEP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(
+            if vendor == NVIDIA {
+                reached / 2
+            } else {
+                CARD_KEPT_FOR_HOST
+            },
+            |mb| mb << 20,
+        )
+}
+
+const AMD: u32 = 0x1002;
+const NVIDIA: u32 = 0x10de;
+
 const PAGES: usize = 1 << 21;
 static COVER: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static WANTED: AtomicU64 = AtomicU64::new(0);
@@ -478,7 +498,7 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
-fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
+fn card_memory(memory: &MemoryProperties, vendor: u32) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
         .iter()
@@ -494,7 +514,7 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     Some((
         kind as u32,
         reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
+            .saturating_sub(card_kept_for_host(vendor, reached))
             .max(CARD_FOR_TITLE_AT_LEAST),
     ))
 }
@@ -547,19 +567,20 @@ fn load() -> Option<Um> {
     for &physical in &devices[..count as usize] {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
+        // NVIDIA's driver takes the same calls through nvidia/um-layer.
+        if matches!(p.vendor, AMD | NVIDIA) && p.kind == 2 {
+            picked = Some((physical, p.vendor));
             break;
         }
     }
-    let physical = picked?;
+    let (physical, vendor) = picked?;
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
     let ram = kinds
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
-    let vram = card_memory(&memory);
+    let vram = card_memory(&memory, vendor);
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
@@ -641,7 +662,7 @@ fn load() -> Option<Um> {
     }
     if !lazy::probe(&um) || !lazy::probe_card(&um) {
         tracing::error!(
-            "unified memory: the driver does not map title pages on demand (not the RADV that setup.sh builds, or RADV_VUM_KEEP is not set)"
+            "unified memory: the driver does not map title pages on demand (not the RADV or the NVIDIA layer that setup.sh builds)"
         );
         return None;
     }
@@ -805,7 +826,7 @@ impl Um {
 pub fn require() {
     if get().is_none() {
         tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+            "unified memory is not there: this needs the RADV (AMD) or the Vulkan layer (NVIDIA) that setup.sh builds"
         );
         std::process::exit(1);
     }

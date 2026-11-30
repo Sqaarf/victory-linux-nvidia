@@ -1,0 +1,356 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Exercises the layer as crate::um and vkd3d-proton use it, natively:
+ *   cc -I<vulkan headers> test_layer.c -lvulkan -o test_layer
+ *   VK_LAYER_PATH=<dir of the manifest> VK_INSTANCE_LAYERS=VK_LAYER_VICTORY_unified_memory ./test_layer
+ */
+#define _GNU_SOURCE
+#include <vulkan/vulkan.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#define STYPE_ALIAS ((VkStructureType)1000999001)
+#define SPACE_BIT 0x80000000u
+#define HIDDEN 0x40000000u
+#define REVEAL 0x20000000u
+
+typedef struct {
+   VkStructureType sType;
+   const void *pNext;
+   void *pAddress;
+   VkDeviceSize size;
+   uint32_t protection;
+} Alias;
+
+static int failures;
+#define CHECK(what, cond)                                                                                             \
+   do {                                                                                                               \
+      int ok_ = (cond);                                                                                               \
+      printf("%s %s\n", ok_ ? "ok  " : "FAIL", what);                                                                 \
+      failures += !ok_;                                                                                               \
+   } while (0)
+
+static VkInstance
+instance(const char *app, const char *engine)
+{
+   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, app, 0, engine, 0, VK_API_VERSION_1_3};
+   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &ai};
+   VkInstance i;
+   if (vkCreateInstance(&ii, 0, &i)) {
+      puts("no instance");
+      exit(1);
+   }
+   return i;
+}
+
+static VkPhysicalDevice
+physical(VkInstance i)
+{
+   uint32_t n = 1;
+   VkPhysicalDevice p;
+   vkEnumeratePhysicalDevices(i, &n, &p);
+   return p;
+}
+
+static uint32_t
+type_with(VkPhysicalDevice p, VkMemoryPropertyFlags flags)
+{
+   VkPhysicalDeviceMemoryProperties m;
+   vkGetPhysicalDeviceMemoryProperties(p, &m);
+   for (uint32_t t = 0; t < m.memoryTypeCount; t++)
+      if (m.memoryTypes[t].propertyFlags == flags)
+         return t;
+   return UINT32_MAX;
+}
+
+static PFN_vkMapMemory2KHR map2;
+static PFN_vkUnmapMemory2KHR unmap2;
+
+static VkResult
+alias(VkDevice d, VkDeviceMemory m, uint64_t offset, uint64_t size, void *at, uint32_t prot)
+{
+   Alias a = {STYPE_ALIAS, 0, at, 0, prot};
+   VkMemoryMapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &a, 0, m, offset, size};
+   void *out = NULL;
+   VkResult r = map2(d, &info, &out);
+   return r ? r : (out == at || (prot & (SPACE_BIT | REVEAL)) ? VK_SUCCESS : VK_ERROR_UNKNOWN);
+}
+
+static VkResult
+hide(VkDevice d, VkDeviceMemory anchor, void *at, uint64_t size)
+{
+   Alias a = {STYPE_ALIAS, 0, at, size, 0};
+   VkMemoryUnmapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, &a, 0, anchor};
+   return unmap2(d, &info);
+}
+
+/* The card's device, as vkd3d-proton makes it. */
+static VkDevice card;
+static VkQueue queue;
+static VkCommandPool pool;
+static VkBuffer readback;
+static volatile uint32_t *readback_cpu;
+
+static void
+gpu(void (*record)(VkCommandBuffer, void *), void *arg)
+{
+   VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, pool, 0, 1};
+   VkCommandBuffer cb;
+   vkAllocateCommandBuffers(card, &ca, &cb);
+   VkCommandBufferBeginInfo be = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+   vkBeginCommandBuffer(cb, &be);
+   record(cb, arg);
+   VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT};
+   VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, 0, 0, 1, &mb};
+   vkCmdPipelineBarrier2(cb, &dep);
+   vkEndCommandBuffer(cb);
+   VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, 0, cb};
+   VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, 0, 0, 0, 0, 1, &cbi};
+   vkQueueSubmit2(queue, 1, &si, VK_NULL_HANDLE);
+   vkQueueWaitIdle(queue);
+   vkFreeCommandBuffers(card, pool, 1, &cb);
+}
+
+struct copy {
+   VkBuffer from;
+   uint64_t at;
+};
+static void
+rec_copy(VkCommandBuffer cb, void *arg)
+{
+   struct copy *c = arg;
+   VkBufferCopy r = {c->at, 0, 256};
+   vkCmdCopyBuffer(cb, c->from, readback, 1, &r);
+}
+struct fill {
+   VkBuffer to;
+   uint64_t at;
+   uint32_t value;
+};
+static void
+rec_fill(VkCommandBuffer cb, void *arg)
+{
+   struct fill *f = arg;
+   vkCmdFillBuffer(cb, f->to, f->at, 4, f->value);
+}
+
+static uint32_t
+read_mirror(VkBuffer mirror, uint64_t at)
+{
+   struct copy c = {mirror, at};
+   gpu(rec_copy, &c);
+   return readback_cpu[0];
+}
+
+int
+main(void)
+{
+   /* crate::um's own device */
+   VkInstance ui = instance("victory", "victory");
+   VkPhysicalDevice up = physical(ui);
+   float one = 1;
+   VkDeviceQueueCreateInfo uq = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, 0, 1, &one};
+   const char *uext[] = {"VK_KHR_external_memory_fd"};
+   VkDeviceCreateInfo udi = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, 0, 0, 1, &uq, 0, 0, 1, uext, 0};
+   VkDevice ud;
+   CHECK("victory's device", vkCreateDevice(up, &udi, 0, &ud) == VK_SUCCESS);
+   map2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(ud, "vkMapMemory2KHR");
+   unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(ud, "vkUnmapMemory2KHR");
+   if (!map2)
+      map2 = (PFN_vkMapMemory2KHR)vkGetDeviceProcAddr(ud, "vkMapMemory2");
+   if (!unmap2)
+      unmap2 = (PFN_vkUnmapMemory2KHR)vkGetDeviceProcAddr(ud, "vkUnmapMemory2");
+   const uint32_t ram = type_with(up, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+   const uint32_t vram = type_with(up, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+   VkExportMemoryAllocateInfo ex = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, 0,
+                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+   VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ex, 64 << 10, ram};
+   VkDeviceMemory anchor, ram_pool, vram_pool = VK_NULL_HANDLE;
+   CHECK("anchor", vkAllocateMemory(ud, &ai, 0, &anchor) == VK_SUCCESS);
+   ai.allocationSize = 64 << 20;
+   CHECK("RAM pool", vkAllocateMemory(ud, &ai, 0, &ram_pool) == VK_SUCCESS);
+   uint32_t *ram_window;
+   CHECK("RAM window", vkMapMemory(ud, ram_pool, 0, VK_WHOLE_SIZE, 0, (void **)&ram_window) == VK_SUCCESS);
+   uint32_t *vram_window = NULL;
+   if (vram != UINT32_MAX) {
+      /* Large: NVIDIA's dma-buf mapping of card memory goes wrong past its first
+       * contiguous run (~1.4 MiB into a 16 MiB allocation, driver 615, resizable BAR). */
+      ai.allocationSize = 256 << 20;
+      ai.memoryTypeIndex = vram;
+      CHECK("VRAM pool", vkAllocateMemory(ud, &ai, 0, &vram_pool) == VK_SUCCESS);
+      CHECK("VRAM window", vkMapMemory(ud, vram_pool, 0, VK_WHOLE_SIZE, 0, (void **)&vram_window) == VK_SUCCESS);
+   }
+
+   /* The title's address space: 8 GiB reserved, declared. */
+   const uint64_t space_size = 8ull << 30;
+   char *space = mmap((void *)0x200000000ull, space_size, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+   CHECK("space reserved", space != MAP_FAILED);
+   CHECK("space declared", alias(ud, anchor, 0, space_size, space, SPACE_BIT) == VK_SUCCESS);
+
+   /* Shown to the processor: the window and the title's address are one memory. */
+   char *at1 = space + (16 << 20);
+   CHECK("RAM pool shown at a title address", alias(ud, ram_pool, 1 << 20, 256 << 10, at1, 3) == VK_SUCCESS);
+   ram_window[(1 << 20) / 4] = 0x11111111;
+   CHECK("title address sees the window", ((volatile uint32_t *)at1)[0] == 0x11111111);
+   ((volatile uint32_t *)at1)[1] = 0x22222222;
+   CHECK("window sees the title address", ram_window[(1 << 20) / 4 + 1] == 0x22222222);
+   char *at1b = space + (32 << 20);
+   CHECK("same pages shown twice", alias(ud, ram_pool, 1 << 20, 64 << 10, at1b, 3) == VK_SUCCESS);
+   CHECK("both places one memory", ((volatile uint32_t *)at1b)[0] == 0x11111111);
+
+   /* Shown to the card only: the processor's page keeps what it had. */
+   char *plain = mmap(NULL, 64 << 10, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   plain[0] = 42;
+   CHECK("card-only mapping", alias(ud, anchor, 0, 64 << 10, plain, 0) == VK_SUCCESS);
+   CHECK("processor page untouched", plain[0] == 42);
+   CHECK("hidden mapping", alias(ud, anchor, 0, 64 << 10, plain, HIDDEN) == VK_SUCCESS);
+   CHECK("reveal", alias(ud, anchor, 0, 64 << 10, plain, REVEAL) == VK_SUCCESS);
+   CHECK("hide", hide(ud, anchor, plain, 64 << 10) == VK_SUCCESS);
+
+   /* vkd3d-proton's device */
+   VkInstance ci = instance("victory.exe", "vkd3d");
+   VkPhysicalDevice cp = physical(ci);
+   VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+   f13.synchronization2 = 1;
+   VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+   f12.timelineSemaphore = 1;
+   f12.bufferDeviceAddress = 1;
+   VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+   const char *cext[] = {"VK_EXT_external_memory_host"};
+   VkDeviceCreateInfo cdi = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2, 0, 1, &uq, 0, 0, 1, cext, 0};
+   CHECK("card device", vkCreateDevice(cp, &cdi, 0, &card) == VK_SUCCESS);
+   vkGetDeviceQueue(card, 0, 0, &queue);
+   VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, 0, 0, 0};
+   vkCreateCommandPool(card, &pci, 0, &pool);
+   {
+      VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, 4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+      vkCreateBuffer(card, &bi, 0, &readback);
+      VkMemoryAllocateInfo ri = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, 1 << 16, type_with(cp, 0xe)};
+      VkDeviceMemory rm;
+      vkAllocateMemory(card, &ri, 0, &rm);
+      vkBindBufferMemory(card, readback, rm, 0);
+      vkMapMemory(card, rm, 0, VK_WHOLE_SIZE, 0, (void **)&readback_cpu);
+   }
+
+   /* OpenExistingHeapFromAddress1 over the first 3.75 GiB of the space */
+   PFN_vkGetMemoryHostPointerPropertiesEXT host_props =
+      (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(card, "vkGetMemoryHostPointerPropertiesEXT");
+   VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+   CHECK("host pointer properties in the space",
+         host_props(card, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, space, &hp) == VK_SUCCESS &&
+            hp.memoryTypeBits);
+   const uint64_t chunk = 0xf0000000ull;
+   VkExternalMemoryBufferCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, 0,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+   VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext, 0, chunk,
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+   VkBuffer mirror;
+   CHECK("heap buffer", vkCreateBuffer(card, &bi, 0, &mirror) == VK_SUCCESS);
+   VkMemoryRequirements mr;
+   vkGetBufferMemoryRequirements(card, mirror, &mr);
+   CHECK("heap buffer takes host memory", (mr.memoryTypeBits & hp.memoryTypeBits) != 0);
+   VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, 0,
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, space};
+   VkMemoryAllocateFlagsInfo flags = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &imp,
+                                      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+   VkMemoryAllocateInfo mi = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags, chunk,
+                              __builtin_ctz(mr.memoryTypeBits & hp.memoryTypeBits)};
+   VkDeviceMemory mirror_memory;
+   CHECK("title memory opened", vkAllocateMemory(card, &mi, 0, &mirror_memory) == VK_SUCCESS);
+   CHECK("bound", vkBindBufferMemory(card, mirror, mirror_memory, 0) == VK_SUCCESS);
+   VkBufferDeviceAddressInfo bda = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, 0, mirror};
+   CHECK("device address", vkGetBufferDeviceAddress(card, &bda) != 0);
+
+   CHECK("card reads what was shown before the window", read_mirror(mirror, 16 << 20) == 0x11111111);
+   CHECK("and the same pages at their second place", read_mirror(mirror, 32 << 20) == 0x11111111);
+   ram_window[(1 << 20) / 4] = 0x33333333;
+   CHECK("card reads the processor's later write", read_mirror(mirror, 16 << 20) == 0x33333333);
+   struct fill f = {mirror, (16 << 20) + 8, 0x44444444};
+   gpu(rec_fill, &f);
+   CHECK("processor reads the card's write", ((volatile uint32_t *)at1)[2] == 0x44444444);
+
+   /* Shown after the window: the next submission sees it */
+   char *at2 = space + (48 << 20);
+   ram_window[(4 << 20) / 4] = 0x55555555;
+   CHECK("shown later", alias(ud, ram_pool, 4 << 20, 1 << 20, at2, 3) == VK_SUCCESS);
+   CHECK("card sees the later mapping", read_mirror(mirror, 48 << 20) == 0x55555555);
+
+   /* Lazily: hidden from the card until revealed */
+   char *at3 = space + (64 << 20);
+   ram_window[(8 << 20) / 4] = 0x66666666;
+   CHECK("hidden", alias(ud, ram_pool, 8 << 20, 64 << 10, at3, 3 | HIDDEN) == VK_SUCCESS);
+   CHECK("card does not see the hidden mapping", read_mirror(mirror, 64 << 20) == 0);
+   CHECK("reveal", alias(ud, anchor, 0, 64 << 10, at3, REVEAL) == VK_SUCCESS);
+   CHECK("card sees it once revealed", read_mirror(mirror, 64 << 20) == 0x66666666);
+
+   if (vram_pool) {
+      char *at4 = space + (80 << 20);
+      CHECK("VRAM pool shown", alias(ud, vram_pool, 2 << 20, 1 << 20, at4, 3) == VK_SUCCESS);
+      ((volatile uint32_t *)at4)[0] = 0x77777777;
+      CHECK("VRAM: window sees the title's write", vram_window[(2 << 20) / 4] == 0x77777777);
+      CHECK("VRAM: card sees it", read_mirror(mirror, 80 << 20) == 0x77777777);
+
+      /* Every page of 8 MiB far into the pool, shown at a title address. */
+      for (uint64_t o = 0; o < (8 << 20); o += 4096)
+         vram_window[((200ull << 20) + o) / 4] = 0x70000000u + (uint32_t)(o >> 12);
+      char *at6 = space + (96 << 20);
+      CHECK("VRAM far into the pool shown", alias(ud, vram_pool, 200ull << 20, 8 << 20, at6, 3) == VK_SUCCESS);
+      int wrong = 0;
+      for (uint64_t o = 0; o < (8 << 20); o += 4096)
+         wrong += ((volatile uint32_t *)(at6 + o))[0] != 0x70000000u + (uint32_t)(o >> 12);
+      CHECK("VRAM: every page far into the pool is the pool's", wrong == 0);
+      CHECK("VRAM: card sees a page far into it", read_mirror(mirror, (96 << 20) + (5 << 20)) == 0x70000500u);
+
+      /* Its place let go and another shown: the handle is reused, the old place gone. */
+      CHECK("VRAM unmapped", hide(ud, anchor, at4, 1 << 20) == VK_SUCCESS);
+      char *at7 = space + (112 << 20);
+      CHECK("VRAM shown again elsewhere", alias(ud, vram_pool, 2 << 20, 1 << 20, at7, 3) == VK_SUCCESS);
+      CHECK("VRAM: the new place is the pool's", ((volatile uint32_t *)at7)[0] == 0x77777777);
+      CHECK("VRAM: the far place still is", ((volatile uint32_t *)(at6 + (3 << 20)))[0] == 0x70000300u);
+   }
+
+   /* A second, overlapping window, as at the next 2 GiB stride, made as Wine
+    * passes it on: without the host-allocation structure. */
+   VkBuffer mirror2;
+   VkBufferCreateInfo as_wine = bi;
+   as_wine.pNext = NULL;
+   vkCreateBuffer(card, &as_wine, 0, &mirror2);
+   VkDeviceMemory mirror2_memory;
+   imp.pHostPointer = space + (2ull << 30);
+   vkAllocateMemory(card, &mi, 0, &mirror2_memory);
+   vkBindBufferMemory(card, mirror2, mirror2_memory, 0);
+   char *at5 = space + (2ull << 30) + (4 << 20);
+   ram_window[(12 << 20) / 4] = 0x88888888;
+   alias(ud, ram_pool, 12 << 20, 64 << 10, at5, 3);
+   CHECK("first window sees a mapping past 2 GiB", read_mirror(mirror, (2ull << 30) + (4 << 20)) == 0x88888888);
+   CHECK("second window sees it at its own offset", read_mirror(mirror2, 4 << 20) == 0x88888888);
+
+   /* Unmapped: the processor loses it, the card keeps its old view (RADV's keep) */
+   CHECK("unmap", hide(ud, anchor, at2, 1 << 20) == VK_SUCCESS);
+   CHECK("card keeps the old view", read_mirror(mirror, 48 << 20) == 0x55555555);
+
+   /* A pool goes: nothing the card sees refers to it any more */
+   vkFreeMemory(ud, ram_pool, 0);
+   CHECK("card no longer sees a freed pool", read_mirror(mirror, 16 << 20) == 0);
+   if (vram_pool)
+      vkFreeMemory(ud, vram_pool, 0);
+
+   vkDestroyBuffer(card, mirror, 0);
+   vkFreeMemory(card, mirror_memory, 0);
+   vkDestroyBuffer(card, mirror2, 0);
+   vkFreeMemory(card, mirror2_memory, 0);
+   vkDeviceWaitIdle(card);
+   vkDestroyDevice(card, 0);
+   vkDestroyDevice(ud, 0);
+   printf("%d failures\n", failures);
+   return failures != 0;
+}
