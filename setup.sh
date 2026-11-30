@@ -113,10 +113,17 @@ step_mesa() {
 
 step_vkd3d() {
   source_of vkd3d "${VKD3D[@]}"
-  local b=$deps/vkd3d/build
+  local b=$deps/vkd3d/build c_args=()
+  # mingw-w64 < 12 (e.g. Ubuntu 24.04's 11.0.1) lacks PATHCCH_NONE, which vkd3d-proton uses
+  if ! printf '#include <windows.h>\n#include <pathcch.h>\nint x = PATHCCH_NONE;\n' |
+      x86_64-w64-mingw32-gcc -fsyntax-only -x c - 2>/dev/null; then
+    c_args=(-Dc_args=-DPATHCCH_NONE=0)
+  fi
   if [ ! -f "$b/build.ninja" ]; then
     logged vkd3d meson setup "$b" "$deps/vkd3d" --cross-file "$deps/vkd3d/build-win64.txt" --buildtype release \
-      -Denable_tests=false -Denable_extras=false
+      -Denable_tests=false -Denable_extras=false "${c_args[@]}"
+  elif (( ${#c_args[@]} )); then
+    logged vkd3d meson configure "$b" "${c_args[@]}"
   fi
   echo "building vkd3d"
   logged vkd3d meson compile -C "$b"

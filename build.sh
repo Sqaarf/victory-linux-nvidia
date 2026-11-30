@@ -3,6 +3,13 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 sdk=$root/deps/msvc
 if [ ! -d "$sdk/VC" ]; then echo "no sdk: run $root/setup.sh sdk"; exit 1; fi
+# rustc and the cc crate split these flags on whitespace: reach the sdk through a path without spaces
+if [[ $sdk == *[[:space:]]* ]]; then
+  link=${XDG_CACHE_HOME:-$HOME/.cache}/victory-xmem-msvc
+  mkdir -p "$(dirname "$link")"
+  ln -sfn "$sdk" "$link"
+  sdk=$link
+fi
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
