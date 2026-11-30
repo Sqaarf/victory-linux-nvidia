@@ -1572,6 +1572,9 @@ pub(crate) fn near_heaps(va: u64) -> String {
 /// the last slot is the null slot every view index at or past it reads.
 const VIEWS: u32 = 1 << 21;
 
+/// The fewest views a host view heap may hold (resource binding tiers 1 and 2).
+const LEAST_VIEWS: u32 = 1_000_000;
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -1602,12 +1605,31 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = VIEWS;
-        if !fits(views) {
+        // NVIDIA's heaps hold 2^20 descriptors less a reserve: the most that
+        // fits, if not all of [`VIEWS`] (the title's highest slot seen is about
+        // 720,000; `crate::records` sizes its slots to what is left).
+        let views = if fits(VIEWS) {
+            VIEWS
+        } else if fits(LEAST_VIEWS) {
+            let (mut lo, mut hi) = (LEAST_VIEWS, VIEWS);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            tracing::warn!(
+                views = lo,
+                "host view heaps are capped below {VIEWS} views: fewer slots for views by record and for the title's own"
+            );
+            lo
+        } else {
             crate::host::fail(format_args!(
-                "the host makes no view heap of {views} views: the title's view records are read through one"
+                "the host makes no view heap of {LEAST_VIEWS} views: the title's view records are read through one"
             ));
-        }
+        };
         tracing::info!(
             views,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
@@ -1703,7 +1725,13 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            // The record slots sit just under the null slot (`set_records`).
+            let reserved = if victory_shader::emit::records() != 0 {
+                crate::records::RESERVED
+            } else {
+                0
+            };
+            let fitted = if count + extra + reserved <= null {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
@@ -1712,7 +1740,7 @@ impl HostHeap {
                     count,
                     "host view heap capped at {size}; views past it read a null slot"
                 );
-                null - extra
+                null - extra - reserved
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),

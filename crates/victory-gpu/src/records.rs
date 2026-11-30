@@ -10,6 +10,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::descriptor::host::HostHeap;
 use crate::descriptor::{Heap, VIEW_TAG, View};
 
+/// Views by record on a host that takes heaps of 2^21 views; fewer where
+/// the host's heap is smaller (NVIDIA), so that they, the dynamic slots and
+/// the record slots fit under the null slot ([`Canon::slots`]).
 pub(crate) const SLOTS: u32 = 1 << 20;
 pub(crate) const RESERVED: u32 = 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
 pub(crate) const BUFFER: u32 = 1 << 31;
@@ -34,6 +37,8 @@ pub(crate) struct Canon {
     heap: &'static Heap,
     pub(crate) host: &'static HostHeap,
     start: u64,
+    /// The views by record this host's heap holds (at most [`SLOTS`]).
+    slots: u32,
     keys: Box<[AtomicU64]>,
     refs: Box<[AtomicU32]>,
     named: Box<[AtomicU32]>,
@@ -145,7 +150,7 @@ pub(crate) fn canon() -> &'static Canon {
             ),
         }
         tracing::info!(
-            slots = SLOTS,
+            slots = c.slots,
             first = victory_shader::emit::records(),
             "records: the card reads the title's view records and its memory by address"
         );
@@ -428,8 +433,12 @@ pub(crate) fn shape_made(n: u32, view: &View) {
 impl Canon {
     fn new() -> Canon {
         crate::descriptor::host::probe_view_limit();
+        let slots = SLOTS.min(
+            victory_shader::emit::view_heap_limit()
+                .saturating_sub(crate::descriptor::host::DYNAMIC),
+        );
         let made = (victory_shader::emit::records() != 0)
-            .then(|| crate::descriptor::canon_heap(SLOTS))
+            .then(|| crate::descriptor::canon_heap(slots))
             .flatten()
             .and_then(|heap| heap.host().map(|host| (heap, host)));
         let Some((heap, host)) = made else {
@@ -443,9 +452,10 @@ impl Canon {
             heap,
             host,
             start: heap.start,
-            keys: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
-            refs: cells(SLOTS),
-            named: cells(SLOTS),
+            slots,
+            keys: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+            refs: cells(slots),
+            named: cells(slots),
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             free: Mutex::new(Vec::new()),
             next: AtomicU32::new(1),
@@ -498,10 +508,10 @@ impl Canon {
             return slot;
         }
         let slot = self.next.fetch_add(1, AcqRel);
-        if slot < SLOTS {
+        if slot < self.slots {
             return slot;
         }
-        self.next.store(SLOTS, Release);
+        self.next.store(self.slots, Release);
         0
     }
 
@@ -518,7 +528,7 @@ impl Canon {
             if slot == 0 {
                 drop(map);
                 let rest = REST.load(Relaxed);
-                self.reclaim(SLOTS, rest, rest);
+                self.reclaim(self.slots, rest, rest);
                 map = shard.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&slot) = map.get(&key) {
                     return slot;
@@ -574,7 +584,7 @@ impl Canon {
     }
 
     fn reclaim(&self, most: u32, rest: u32, long: u32) {
-        let end = self.next.load(Acquire).min(SLOTS);
+        let end = self.next.load(Acquire).min(self.slots);
         if end <= 1 || rest == u32::MAX {
             return;
         }
@@ -635,8 +645,8 @@ impl Canon {
     }
 
     fn long(&self, rest: u32) -> u32 {
-        let crowded = self.next.load(Relaxed) > SLOTS / 2
-            && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (SLOTS / 16) as usize;
+        let crowded = self.next.load(Relaxed) > self.slots / 2
+            && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (self.slots / 16) as usize;
         if crowded {
             rest.saturating_mul(LONG)
         } else {
@@ -928,7 +938,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let c = canon();
     let (held, free) = (
-        c.next.load(Relaxed).min(SLOTS),
+        c.next.load(Relaxed).min(c.slots),
         c.free.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
     tracing::info!(
