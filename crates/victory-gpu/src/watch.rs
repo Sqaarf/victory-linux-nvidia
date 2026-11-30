@@ -2187,8 +2187,15 @@ fn known_holes() -> bool {
 
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
-/// ordinary commit cannot do.
+/// ordinary commit cannot do. Asked of blocks known uncommitted.
 fn placeholder(block: usize) -> bool {
+    // A reservation the runtime made as a placeholder for the title: known
+    // without asking (Wine answers the question below with no kind of region
+    // at all, so no hole was ever known there, and every asking of a range
+    // with holes went the long way, under the guards' lock).
+    if known_placeholder(block * BLOCK) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2228,6 +2235,31 @@ fn placeholder(block: usize) -> bool {
         )
     };
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+}
+
+/// Placeholder reservations the runtime made for the title (start, end).
+static PLACEHOLDERS: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Whether the runtime's placeholders are trusted for holes
+/// (`VICTORY_RUNTIME_PLACEHOLDERS`, on; `0`: only the question to Windows,
+/// as before).
+fn runtime_placeholders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RUNTIME_PLACEHOLDERS").is_none_or(|v| v != "0"))
+}
+
+fn known_placeholder(at: usize) -> bool {
+    runtime_placeholders()
+        && PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner()).range(..=at).next_back().is_some_and(|(_, &end)| at < end)
+}
+
+/// The runtime reserved `[at, at + len)` for the title as a placeholder: its
+/// pages come to be only by mapping views in its place, so a block of it
+/// with nothing there is a hole until the runtime says otherwise.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len != 0 {
+        PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
+    }
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -3918,6 +3950,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     holes_changed(at, len);
+    {
+        // Released: no longer a placeholder of the runtime's.
+        let mut p = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
+        let end = if len == 0 { at + 1 } else { at.saturating_add(len) };
+        let gone: Vec<usize> = p.range(..end).filter(|&(_, &e)| e > at).map(|(&s, _)| s).collect();
+        for start in gone {
+            p.remove(&start);
+        }
+    }
     crate::wc::freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4335,6 +4376,8 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            // As the runtime tells of its placeholders.
+            title_memory_placeholder(p, blocks * BLOCK);
             assert_ne!(p, 0);
             for block in 0..blocks - 1 {
                 assert_ne!(
@@ -4738,6 +4781,8 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            // As the runtime tells of its placeholders.
+            title_memory_placeholder(p, 3 * BLOCK);
             assert_ne!(p, 0);
             let section = CreateFileMappingW(
                 -1isize as _,
@@ -4830,6 +4875,8 @@ mod tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            // As the runtime tells of its placeholders.
+            title_memory_placeholder(p, 3 * BLOCK);
             assert_ne!(p, 0);
             let section = CreateFileMappingW(
                 -1isize as _,
@@ -5721,6 +5768,8 @@ mod many_askers_tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            // As the runtime tells of its placeholders.
+            crate::watch::title_memory_placeholder(at, BLOCKS * PAGE);
             let section =
                 CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * PAGE) as u32, std::ptr::null());
             (at, section)
@@ -5744,7 +5793,13 @@ mod many_askers_tests {
         };
         map(1);
         map(5);
-        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7) && !super::placeholder(at / PAGE + 5));
+        assert!(super::placeholder(at / PAGE) && super::placeholder(at / PAGE + 7));
+        // (The runtime's list says "in a placeholder reservation"; it is asked
+        // only of blocks known uncommitted. Windows' answer tells a mapped
+        // view apart, Wine's tells nothing.)
+        if !super::runtime_placeholders() {
+            assert!(!super::placeholder(at / PAGE + 5));
+        }
         let end = at + BLOCKS * PAGE;
         let ask = |since: u64| -> (u64, Vec<usize>) {
             let (now, written) = writes(at, end, true).expect("a view");
@@ -5807,6 +5862,8 @@ mod many_askers_tests {
                 std::ptr::null_mut(),
                 0,
             ) as usize;
+            // As the runtime tells of its placeholders.
+            crate::watch::title_memory_placeholder(at, BLOCKS * PAGE);
             for block in 0..BLOCKS - 1 {
                 VirtualFree((at + block * PAGE) as *mut _, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
             }

@@ -180,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        victory_gpu::title_memory_placeholder(at as usize, size);
+    }
     // The title may pass MEM_RESERVE_PLACEHOLDER directly, without the
     // console's PAGES_64K bits. Track the actual reservation made above so
     // arrange can give either form consecutive physical-page slices.
