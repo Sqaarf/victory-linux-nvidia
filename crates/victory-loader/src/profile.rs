@@ -9,6 +9,16 @@
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
 //! frame at that moment.
+//!
+//! Under Wine the frames are not unwound but looked for
+//! (`VICTORY_PROFILE_SCAN=0`: unwound, as elsewhere; `1`: looked for
+//! everywhere): the instruction the thread is at, then every word of its
+//! stack that points into a loaded image's code ([`scanned`]). Wine's
+//! unwinder read address 0 for a thread suspended at some instruction of the
+//! title's, in the first rounds of a profile (the run ended there), and a
+//! fault inside it cannot be taken back. A word that is no return address
+//! any more (a frame given up, its bytes not written since) counts as one:
+//! the innermost frame is exact, the callers above it are a superset.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -19,8 +29,103 @@ use windows_sys::Win32::System::Threading::{
     GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::crash::{MAX_FRAMES, locate};
+use crate::stacks::{context_of, frames_of, name_of, other_threads, start_of};
+
+/// Whether frames are looked for in the stack's words (see the file).
+fn scans() -> bool {
+    match std::env::var("VICTORY_PROFILE_SCAN").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some(_) => true,
+        None => {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+    }
+}
+
+/// The executable sections of the images loaded now, first address and past
+/// the last, in order.
+fn code() -> Vec<(u64, u64)> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+    const EXECUTE: u32 = 0x2000_0000;
+    let mut ranges = Vec::new();
+    // SAFETY: a snapshot of this process's modules, closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ranges;
+    }
+    // SAFETY: zeroed is a valid MODULEENTRY32W; its size is set before use.
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        let (base, size) = (entry.modBaseAddr as usize, entry.modBaseSize as usize);
+        let mut page = [0u8; 4096];
+        let bound = size.min(page.len());
+        if bound >= 64 && crate::read_own_memory(base, &mut page[..bound]) {
+            let u16_at = |i: usize| u16::from_le_bytes([page[i], page[i + 1]]) as usize;
+            let u32_at = |i: usize| u32::from_le_bytes([page[i], page[i + 1], page[i + 2], page[i + 3]]);
+            let pe = u32_at(0x3c) as usize;
+            if pe.saturating_add(24) <= bound && u32_at(pe) == 0x4550 {
+                let first = pe + 24 + u16_at(pe + 20);
+                for section in (0..u16_at(pe + 6)).map(|i| first + 40 * i).take_while(|s| s + 40 <= bound) {
+                    let from = u32_at(section + 12) as usize;
+                    let end = from.saturating_add(u32_at(section + 8) as usize).min(size);
+                    if from < end && u32_at(section + 36) & EXECUTE != 0 {
+                        ranges.push(((base + from) as u64, (base + end) as u64));
+                    }
+                }
+            }
+        }
+        // SAFETY: as above.
+        more = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    ranges.sort_unstable();
+    ranges
+}
+
+/// The thread's frames as the file says: where it is, and the words of its
+/// stack that point into `code`. Nothing is allocated or locked while it is
+/// suspended.
+fn scanned(thread: HANDLE, code: &[(u64, u64)]) -> Vec<u64> {
+    /// Words looked at: what the innermost frames take.
+    const WORDS: usize = 1024;
+    let mut frames = Vec::with_capacity(MAX_FRAMES);
+    context_of(thread, |context, low, high| {
+        frames.push(context.Rip);
+        let rsp = context.Rsp as usize & !7;
+        if rsp < low || rsp >= high {
+            return;
+        }
+        let mut buffer = [0u8; WORDS * 8];
+        let count = (high - rsp).min(buffer.len());
+        if !crate::read_own_memory(rsp, &mut buffer[..count]) {
+            return;
+        }
+        for bytes in buffer[..count].as_chunks::<8>().0 {
+            let word = u64::from_le_bytes(*bytes);
+            let place = code.partition_point(|r| r.0 <= word);
+            if place > 0 && word < code[place - 1].1 {
+                if frames.len() == MAX_FRAMES {
+                    break;
+                }
+                frames.push(word);
+            }
+        }
+    });
+    frames
+}
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -82,17 +187,22 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     let mut phases: HashMap<u32, u64> = HashMap::new();
     let mut choose_at = Instant::now();
     let mut rounds = 0u64;
+    let scans = scans();
+    let mut code_now = Vec::new();
     while start.elapsed() < to {
         let round = Instant::now();
         if round >= choose_at {
             choose_at = round + CHOOSE;
             choose(&mut threads, &mut chosen);
+            if scans {
+                code_now = code();
+            }
         }
         let phase = phase();
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let frames = if scans { scanned(t.handle, &code_now) } else { frames_of(t.handle).0 };
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;
