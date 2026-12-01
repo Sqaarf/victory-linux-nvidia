@@ -179,6 +179,43 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 
+/// Calls `f` with the suspended thread's context and its stack's limit and
+/// base, then lets it run on. `f` must neither allocate nor take a lock the
+/// thread could hold. Not called if the thread or its context is not to be
+/// had.
+pub(crate) fn context_of(thread: HANDLE, f: impl FnOnce(&CONTEXT, usize, usize)) {
+    let mut info: BasicInfo =
+        BasicInfo { exit_status: 0, teb: std::ptr::null(), client_id: [0; 2], affinity: 0, priority: 0, base_priority: 0 };
+    // SAFETY: a thread of this process that is not this one.
+    if unsafe { SuspendThread(thread) } == u32::MAX {
+        return;
+    }
+    // SAFETY: writes `info`, whose layout and size are the system's.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status == 0 && !info.teb.is_null() {
+        // SAFETY: the TEB of a suspended thread of this process, as in
+        // `frames_of`.
+        let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        // SAFETY: reads the context of the thread suspended above.
+        if unsafe { GetThreadContext(thread, &mut context.0) } != 0 {
+            f(&context.0, low, high);
+        }
+    }
+    // SAFETY: suspended above.
+    unsafe { ResumeThread(thread) };
+}
+
 pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
