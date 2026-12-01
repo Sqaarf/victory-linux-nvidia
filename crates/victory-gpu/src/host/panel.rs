@@ -1256,6 +1256,21 @@ impl Panel {
         };
 
         let (working_bytes, private_bytes) = process_memory();
+        // Measurement (local, for comparing builds): one line a second.
+        {
+            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+                *last = Some(now);
+                tracing::info!(
+                    "um-frame: {:.1} fps, {:.1} ms/frame, private {} MB, working set {} MB",
+                    fps,
+                    ms,
+                    private_bytes >> 20,
+                    working_bytes >> 20
+                );
+            }
+        }
         let [vram_budget, vram_used, _, shared_used] = host.video_memory().unwrap_or_default();
         let (sys_total, sys_avail, commit_left, mem_load_pct) = system_ram();
         let tex_alive_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);

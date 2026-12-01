@@ -1802,7 +1802,7 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
+            // (Local measurement patch: in every build.)
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) =
@@ -1816,10 +1816,8 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
+            // (Local measurement patch: scripted keys in every build.)
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1982,7 +1980,6 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         type Keys = Vec<(Duration, Duration, u8)>;
         fn parse(name: &str) -> Keys {
@@ -2020,11 +2017,19 @@ mod host {
             )
         });
         let (start, boot, world) = &*SCRIPT;
+        // (Local measurement patch: the world-relative script needs the
+        // diagnostics build's world detection.)
+        #[cfg(feature = "diagnostics")]
         let (now, keys) = if !world.is_empty()
             && let Some(t) = victory_gpu::frame::scripted_world()
         {
             (t, world)
         } else {
+            (start.elapsed(), boot)
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let (now, keys) = {
+            let _ = world;
             (start.elapsed(), boot)
         };
         keys.iter()
