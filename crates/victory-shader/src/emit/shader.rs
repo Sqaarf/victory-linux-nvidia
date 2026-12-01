@@ -967,6 +967,17 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        // Vertex outputs stored where their values are made, not at the
+        // console's export ([`super::bitcode::Module::hoist_vertex_stores`]);
+        // only where every lane is a vertex, so a lane writes only its own.
+        // City: the card's time 30.5 -> 27.6 ms a frame, mesh pipelines -24 %.
+        // `VICTORY_MESH_EARLY_STORES=0` keeps the stores at the export.
+        if let (Some(mesh), Some(t)) = (self.mesh, self.threads)
+            && t[0] <= mesh.max_vertices
+            && mesh_early_stores()
+        {
+            self.m.hoist_vertex_stores();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
@@ -1095,4 +1106,11 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// Mesh output stores moved to their values ([`Shader::finish`]): on unless
+/// `VICTORY_MESH_EARLY_STORES=0` (the shader cache keys on the switch).
+fn mesh_early_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_MESH_EARLY_STORES").is_ok_and(|v| v.trim() == "0"))
 }

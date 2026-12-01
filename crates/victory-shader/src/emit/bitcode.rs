@@ -559,6 +559,300 @@ impl Module {
     /// with two back edges, and without asserts recursed without end in
     /// its dominator search (the compile's thread died in the stack
     /// overflow; three of the title's compute programs, faces missing).
+    /// Moves a mesh program's vertex output stores from where the console
+    /// exports them (the end of the program, under the export's condition)
+    /// to where the values they store are made, and returns how many moved.
+    ///
+    /// The console holds what it exports in its registers until the export;
+    /// NVIDIA's compiler does the same with the stores at the end, which in
+    /// the title's mesh programs takes 206 to 255 registers a thread (17 %
+    /// occupancy) where the console used 33 to 137. A store made where its
+    /// value is made frees the register at once: 25 to 45 % fewer registers
+    /// in the programs measured (tools/vk-census/mesh-regs).
+    ///
+    /// A moved store may run where the console would not export (a vertex it
+    /// culls, a path that skips the export): the caller makes sure every lane
+    /// writes only its own vertex, in bounds, which no other lane reads, so
+    /// such a value is one the vertex's undefined output may take. A store
+    /// moves only when it is the only store of its output channel, its value
+    /// is a conversion (shifts, masks, casts, 16-bit halves) of one value
+    /// made elsewhere, and that value is an instruction's (a store follows
+    /// it) or a phi outside any loop whose edges all go straight to it: of
+    /// one instruction's value and constants (the value's store follows its
+    /// making, each constant's is on its edge), or of several made values
+    /// (each stored on its edge: after its making when the edge's block makes
+    /// it, else at the edge's end). So on every path the last store before
+    /// the export's place is of the value the export stores. Stores never precede
+    /// `setMeshOutputCounts` and the thread index, both in the entry block.
+    pub fn hoist_vertex_stores(&mut self) -> usize {
+        let named = |m: &Self, name: &str| m.func_ids.get(name).copied();
+        let stores: Vec<u32> = ["dx.op.storeVertexOutput.f32", "dx.op.storeVertexOutput.i32"]
+            .iter()
+            .filter_map(|n| named(self, n))
+            .collect();
+        let (Some(counts), Some(flat)) = (
+            named(self, "dx.op.setMeshOutputCounts"),
+            named(self, "dx.op.flattenedThreadIdInGroup.i32"),
+        ) else {
+            return 0;
+        };
+        let pure_calls: Vec<u32> = ["dx.op.legacyF16ToF32", "dx.op.legacyF32ToF16"]
+            .iter()
+            .filter_map(|n| named(self, n))
+            .collect();
+        if stores.is_empty() || self.blocks.is_empty() {
+            return 0;
+        }
+        // Where each instruction is: (block, index in the body), phis at usize::MAX.
+        let mut at: HashMap<u32, (usize, usize)> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in &blk.phis {
+                at.insert(i, (b, usize::MAX));
+            }
+            for (k, &i) in blk.body.iter().enumerate() {
+                at.insert(i, (b, k));
+            }
+        }
+        let call_of = |m: &Self, i: u32| match &m.insts[i as usize].op {
+            Op::Call(f, args) => Some((*f, args.clone())),
+            _ => None,
+        };
+        // The entry block's floor: after setMeshOutputCounts and every thread index.
+        let mut floor = None::<usize>;
+        for (k, &i) in self.blocks[0].body.iter().enumerate() {
+            if let Some((f, _)) = call_of(self, i)
+                && (f == counts || f == flat)
+            {
+                floor = Some(floor.map_or(k, |x: usize| x.max(k)));
+            }
+        }
+        let Some(floor) = floor else {
+            return 0;
+        };
+        let counted = self.blocks[0]
+            .body
+            .iter()
+            .any(|&i| call_of(self, i).is_some_and(|(f, _)| f == counts));
+        if !counted {
+            return 0;
+        }
+        let is_flat = |m: &Self, v: V| match v {
+            V::Inst(i) => call_of(m, i).is_some_and(|(f, _)| f == flat),
+            _ => false,
+        };
+        let mut preds = vec![Vec::new(); self.blocks.len()];
+        for b in 0..self.blocks.len() {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s].push(b);
+            }
+        }
+        // Blocks on a cycle: reachable from one of their successors.
+        let on_cycle = |m: &Self, b: usize| {
+            let mut seen = vec![false; m.blocks.len()];
+            let mut work: Vec<usize> = successors(m.blocks[b].term).to_vec();
+            while let Some(x) = work.pop() {
+                if x == b {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[x], true) {
+                    work.extend(successors(m.blocks[x].term).iter());
+                }
+            }
+            false
+        };
+        // Stores by output channel (element, row, column).
+        let mut found: Vec<(usize, usize, u32, Vec<V>)> = Vec::new();
+        let mut channels: HashMap<(V, V, V), usize> = HashMap::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for (k, &i) in blk.body.iter().enumerate() {
+                if let Some((f, args)) = call_of(self, i)
+                    && stores.contains(&f)
+                    && args.len() == 6
+                {
+                    *channels.entry((args[1], args[2], args[3])).or_default() += 1;
+                    found.push((b, k, i, args));
+                }
+            }
+        }
+        // Uses of each instruction, to drop a conversion only the store read.
+        let mut uses = vec![0u32; self.insts.len()];
+        for inst in &self.insts {
+            for_each_operand(&inst.op, |v| {
+                if let V::Inst(i) = v {
+                    uses[i as usize] += 1;
+                }
+            });
+        }
+        for blk in &self.blocks {
+            if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+                uses[c as usize] += 1;
+            }
+        }
+        // Insertions before body index k of block b (k = len: at the end).
+        let mut inserts: std::collections::BTreeMap<(usize, usize), Vec<u32>> = std::collections::BTreeMap::new();
+        let mut removed: std::collections::HashSet<u32> = Default::default();
+        let mut moved = 0;
+        for (b, _k, store, args) in found {
+            if channels[&(args[1], args[2], args[3])] != 1 || !is_flat(self, args[5]) {
+                continue;
+            }
+            // The conversion from the stored value back to the one value it is made of.
+            let mut chain: Vec<u32> = Vec::new();
+            let mut roots: Vec<V> = Vec::new();
+            let mut work = vec![args[4]];
+            let mut ok = true;
+            while let Some(v) = work.pop() {
+                let V::Inst(i) = v else { continue };
+                if chain.contains(&i) || roots.contains(&v) {
+                    continue;
+                }
+                let local = at.get(&i).is_some_and(|&(bb, k)| bb == b && k != usize::MAX);
+                let pure = match &self.insts[i as usize].op {
+                    Op::Bin(op, ..) => !matches!(op, Bin::UDiv | Bin::SDiv | Bin::URem),
+                    Op::Cast(..) | Op::Extract(..) => true,
+                    Op::Call(f, _) => pure_calls.contains(f),
+                    _ => false,
+                };
+                if local && pure {
+                    chain.push(i);
+                    for_each_operand(&self.insts[i as usize].op, |o| work.push(o));
+                } else if is_flat(self, v) {
+                } else {
+                    roots.push(v);
+                }
+            }
+            if roots.len() != 1 {
+                ok = false;
+            }
+            chain.sort_by_key(|i| at[i].1);
+            // Where the value is final: (value, block, insert before index).
+            let mut places: Vec<(V, usize, usize)> = Vec::new();
+            fn plan(
+                m: &Module,
+                v: V,
+                depth: u32,
+                at: &HashMap<u32, (usize, usize)>,
+                floor: usize,
+                preds: &[Vec<usize>],
+                on_cycle: &dyn Fn(&Module, usize) -> bool,
+                out: &mut Vec<(V, usize, usize)>,
+            ) -> bool {
+                let V::Inst(i) = v else { return false };
+                let Some(&(b, k)) = at.get(&i) else {
+                    return false;
+                };
+                if k != usize::MAX {
+                    let k = if b == 0 { k.max(floor) } else { k };
+                    out.push((v, b, k + 1));
+                    return true;
+                }
+                let Op::Phi(inc) = &m.insts[i as usize].op else {
+                    return false;
+                };
+                if depth == 0 || on_cycle(m, b) || inc.len() != preds[b].len() {
+                    return false;
+                }
+                let made: Vec<&(V, usize)> = inc.iter().filter(|(x, _)| !matches!(x, V::Const(_))).collect();
+                let direct = |from: usize| matches!(m.blocks[from].term, Some(Term::Br(t)) if t == b);
+                let end_of = |from: usize| {
+                    let end = m.blocks[from].body.len();
+                    if from == 0 { end.max(floor + 1) } else { end }
+                };
+                if made.len() != 1 {
+                    // Several made values: each is stored on its own edge, after its
+                    // making when its edge's block makes it, else at the edge's end.
+                    // Every edge goes straight to the phi, so a path's last store
+                    // before it is its own edge's.
+                    if !inc.iter().all(|&(_, from)| direct(from)) {
+                        return false;
+                    }
+                    for &(x, from) in inc {
+                        let k = match x {
+                            V::Inst(i) => match at.get(&i) {
+                                Some(&(bb, k)) if bb == from && k != usize::MAX => {
+                                    if from == 0 { k.max(floor) + 1 } else { k + 1 }
+                                }
+                                _ => end_of(from),
+                            },
+                            _ => end_of(from),
+                        };
+                        out.push((x, from, k));
+                    }
+                    return true;
+                }
+                for &(x, from) in inc {
+                    if let V::Const(_) = x {
+                        if !matches!(m.blocks[from].term, Some(Term::Br(t)) if t == b) {
+                            return false;
+                        }
+                        let end = m.blocks[from].body.len();
+                        out.push((x, from, if from == 0 { end.max(floor + 1) } else { end }));
+                    }
+                }
+                plan(m, made[0].0, depth - 1, at, floor, preds, on_cycle, out)
+            }
+            if !ok || !plan(self, roots[0], 4, &at, floor, &preds, &on_cycle, &mut places) {
+                continue;
+            }
+            // A copy of the conversion and the store at each place.
+            for (value, pb, pk) in places {
+                let mut map: HashMap<V, V> = HashMap::new();
+                map.insert(roots[0], value);
+                let mut made = Vec::new();
+                for &c in &chain {
+                    let inst = self.insts[c as usize].clone();
+                    let op = map_operands(&inst.op, |o| *map.get(&o).unwrap_or(&o));
+                    let n = self.insts.len() as u32;
+                    self.insts.push(Inst { ty: inst.ty, op });
+                    map.insert(V::Inst(c), V::Inst(n));
+                    made.push(n);
+                }
+                let inst = self.insts[store as usize].clone();
+                let op = map_operands(&inst.op, |o| *map.get(&o).unwrap_or(&o));
+                let n = self.insts.len() as u32;
+                self.insts.push(Inst { ty: inst.ty, op });
+                made.push(n);
+                inserts.entry((pb, pk)).or_default().extend(made);
+            }
+            fn drop(i: u32, removed: &mut std::collections::HashSet<u32>, insts: &[Inst], uses: &mut [u32]) {
+                removed.insert(i);
+                for_each_operand(&insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] -= 1;
+                    }
+                });
+            }
+            drop(store, &mut removed, &self.insts, &mut uses);
+            // Later links first: a conversion only dropped links read goes too.
+            for &c in chain.iter().rev() {
+                if uses[c as usize] == 0 {
+                    drop(c, &mut removed, &self.insts, &mut uses);
+                }
+            }
+            moved += 1;
+        }
+        if moved == 0 {
+            return 0;
+        }
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            let old = std::mem::take(&mut blk.body);
+            let mut body = Vec::with_capacity(old.len());
+            for (k, &i) in old.iter().enumerate() {
+                if let Some(add) = inserts.get(&(b, k)) {
+                    body.extend(add);
+                }
+                if !removed.contains(&i) {
+                    body.push(i);
+                }
+            }
+            if let Some(add) = inserts.get(&(b, old.len())) {
+                body.extend(add);
+            }
+            blk.body = body;
+        }
+        moved
+    }
+
     pub fn single_latches(&mut self) {
         let n = self.blocks.len();
         if n == 0 {
@@ -1073,6 +1367,24 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     }
 }
 
+/// `op` with every value it reads replaced by `f` of it.
+fn map_operands(op: &Op, mut f: impl FnMut(V) -> V) -> Op {
+    match op {
+        Op::Bin(b, x, y) => Op::Bin(*b, f(*x), f(*y)),
+        Op::Cmp(p, x, y) => Op::Cmp(*p, f(*x), f(*y)),
+        Op::Store(x, y) => Op::Store(f(*x), f(*y)),
+        Op::AtomicRmw(r, x, y) => Op::AtomicRmw(*r, f(*x), f(*y)),
+        Op::Cast(c, v) => Op::Cast(*c, f(*v)),
+        Op::Extract(v, k) => Op::Extract(f(*v), *k),
+        Op::Load(v) => Op::Load(f(*v)),
+        Op::Select(a, b, c) => Op::Select(f(*a), f(*b), f(*c)),
+        Op::CmpXchg(a, b, c) => Op::CmpXchg(f(*a), f(*b), f(*c)),
+        Op::Call(g, args) => Op::Call(*g, args.iter().map(|&a| f(a)).collect()),
+        Op::Phi(inc) => Op::Phi(inc.iter().map(|&(v, b)| (f(v), b)).collect()),
+        Op::Gep(t, p, idx) => Op::Gep(*t, f(*p), idx.iter().map(|&i| f(i)).collect()),
+    }
+}
+
 /// A block's successors (at most two), without allocating.
 struct Succs {
     to: [usize; 2],
@@ -1501,6 +1813,112 @@ mod tests {
         let _ = m.call(exit, f, vec![acc, cur[0]]);
         m.terminate(exit, Term::Ret);
         m
+    }
+
+    /// A mesh program's shape for [`Module::hoist_vertex_stores`]: the entry
+    /// sets the output counts and reads the thread index, then branches on
+    /// `c` to `work` (which makes `v`, and with `two_made` also `w` on the
+    /// other side) or `skip`; the merge has phi(v, 0 or w); the export block
+    /// (under a second condition) stores the phi's high half, converted, to
+    /// channel 0 and `v`'s low bits to channel 1 (twice with `twice`).
+    fn mesh_shape(two_made: bool, twice: bool) -> (Module, [usize; 5]) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let counts_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        let counts = m.function("dx.op.setMeshOutputCounts", counts_ty, Some(Attr::NoUnwind), false);
+        let flat_ty = m.func_ty(i32t, vec![i32t]);
+        let flat = m.function("dx.op.flattenedThreadIdInGroup.i32", flat_ty, Some(Attr::ReadNone), false);
+        let half_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        let half = m.function("dx.op.legacyF16ToF32", half_ty, Some(Attr::ReadNone), false);
+        let i8t = m.int(8);
+        let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let store = m.function("dx.op.storeVertexOutput.f32", store_ty, Some(Attr::NoUnwind), false);
+        let store_i_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, i32t, i32t]);
+        let store_i = m.function("dx.op.storeVertexOutput.i32", store_i_ty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let entry = m.new_block();
+        let (work, skip, merge, export, done) =
+            (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let k = |m: &mut Module, x: u32| m.i32(x);
+        let (c168, c128) = (k(&mut m, 168), k(&mut m, 128));
+        m.call(entry, counts, vec![c168, c128, c128]);
+        let c96 = k(&mut m, 96);
+        let t = m.call(entry, flat, vec![c96]);
+        let one = k(&mut m, 1);
+        let c = m.cmp(entry, pred::EQ, t, one);
+        m.terminate(entry, Term::CondBr(c, work, skip));
+        let v = m.bin(work, Bin::Mul, t, t);
+        m.terminate(work, Term::Br(merge));
+        let other = if two_made { m.bin(skip, Bin::Add, t, one) } else { k(&mut m, 0) };
+        m.terminate(skip, Term::Br(merge));
+        let p = m.phi(merge, i32t);
+        m.set_phi(p, vec![(v, work), (other, skip)]);
+        let d = m.cmp(merge, pred::IULT, p, c128);
+        m.terminate(merge, Term::CondBr(d, export, done));
+        let c16 = k(&mut m, 16);
+        let hi = m.bin(export, Bin::LShr, p, c16);
+        let c131 = k(&mut m, 131);
+        let h = m.call(export, half, vec![c131, hi]);
+        let (c171, z) = (k(&mut m, 171), k(&mut m, 0));
+        let (ch0, ch1) = (m.i8(0), m.i8(1));
+        m.call(export, store, vec![c171, z, z, ch0, h, t]);
+        let mask = k(&mut m, 0xff);
+        let low = m.bin(export, Bin::And, v, mask);
+        m.call(export, store_i, vec![c171, one, z, ch1, low, t]);
+        if twice {
+            m.call(export, store_i, vec![c171, one, z, ch1, low, t]);
+        }
+        m.terminate(export, Term::Br(done));
+        m.terminate(done, Term::Ret);
+        (m, [work, skip, merge, export, done])
+    }
+
+    fn stores_in(m: &Module, b: usize) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput")))
+            .count()
+    }
+
+    #[test]
+    fn vertex_stores_move_to_their_values() {
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(false, false);
+        assert_eq!(m.hoist_vertex_stores(), 2);
+        // Channel 0 (the phi's half): after `v` in work, the constant's on the skip edge;
+        // channel 1 (`v`'s low bits): after `v` in work.
+        assert_eq!(stores_in(&m, work), 2);
+        assert_eq!(stores_in(&m, skip), 1);
+        assert_eq!(stores_in(&m, export), 0);
+        // The conversions only the stores read went with them.
+        assert!(m.blocks[export].body.is_empty(), "{:?}", m.blocks[export].body);
+        // The moved store follows the value it stores.
+        let body = &m.blocks[work].body;
+        let v = body.iter().position(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Mul, ..))).unwrap();
+        let first_store = body.iter().position(|&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput"))).unwrap();
+        assert!(v < first_store);
+        let _ = m.write();
+    }
+
+    #[test]
+    fn vertex_stores_stay_when_moving_is_not_sure() {
+        // Two made values into the phi: each stored on its edge, after its making.
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(true, false);
+        assert_eq!(m.hoist_vertex_stores(), 2);
+        assert_eq!((stores_in(&m, work), stores_in(&m, skip), stores_in(&m, export)), (2, 1, 0));
+        let skip_body = &m.blocks[skip].body;
+        let made = skip_body.iter().position(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..))).unwrap();
+        let stored = skip_body.iter().position(|&i| matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.storeVertexOutput"))).unwrap();
+        assert!(made < stored);
+        let _ = m.write();
+        // A channel stored twice: it stays (channel 0 still moves).
+        let (mut m, [work, skip, _, export, _]) = mesh_shape(false, true);
+        assert_eq!(m.hoist_vertex_stores(), 1);
+        assert_eq!((stores_in(&m, work), stores_in(&m, skip), stores_in(&m, export)), (1, 1, 2));
+        let _ = m.write();
     }
 
     /// FNV-1a, to pin a written module's exact bytes.
