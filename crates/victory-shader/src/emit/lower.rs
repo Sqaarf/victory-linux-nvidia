@@ -853,34 +853,6 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
-pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> {
-    let lane_ops: Vec<usize> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| {
-            block
-                .insts
-                .iter()
-                .any(|i| matches!(i.name(), "v_writelane_b32" | "v_readlane_b32"))
-        })
-        .map(|(b, _)| b)
-        .collect();
-    if lane_ops.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (d, region) in lane_regions(st)? {
-        if st.wave_any.get(d).copied().flatten().is_none() {
-            continue;
-        }
-        if lane_ops.iter().any(|&b| region[b]) {
-            out.push(d);
-        }
-    }
-    Some(out)
-}
-
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
@@ -2009,32 +1981,15 @@ thread_local! {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start,
-/// what it writes for the console's own hardware, and whether the card runs
-/// the ray-tracing node test.
-pub fn host_settings() -> [u32; 5] {
+/// wave, the view heap's limit, where the raw twins of its views start, and
+/// what it writes for the console's own hardware.
+pub fn host_settings() -> [u32; 4] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()),
     ]
-}
-
-static HOST_BVH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Tells the translator that the host's card runs the console's ray-tracing
-/// node test itself, and reads title memory at its own addresses for it
-/// ([`super::shader::USER_MEMORY_CARD`]).
-pub fn set_host_bvh(on: bool) {
-    HOST_BVH.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the node test is translated to the card's own instruction
-/// ([`set_host_bvh`]).
-pub fn host_bvh() -> bool {
-    HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

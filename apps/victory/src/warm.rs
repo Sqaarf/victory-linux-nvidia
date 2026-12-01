@@ -363,7 +363,6 @@ fn run_batches(
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
-                    let mut again = None;
                     while !rest.is_empty() {
                         if failure.get().is_some() {
                             return;
@@ -377,13 +376,8 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                if again == Some(n) {
-                                    bad(n, why);
-                                    rest = after;
-                                } else {
-                                    again = Some(n);
-                                    rest = remaining;
-                                }
+                                bad(n, why);
+                                rest = after;
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -527,8 +521,6 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         .split(',')
         .map(|n| n.parse().context("--these"))
         .collect::<Result<_>>()?;
-    victory_loader::log_crashes_to(dir.join("warm-crashes.log"));
-    victory_loader::end_on_crash();
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
@@ -614,7 +606,6 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
-                [8, 9] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },

@@ -8,8 +8,6 @@ const BUSY: u64 = 1 << 2;
 const HELD: u64 = 1 << 3;
 const EAGER: u64 = 1 << 4;
 const SEEN: u64 = 1 << 5;
-const KEPT: u64 = 1 << 6;
-const ZAPPED: u64 = 1 << 7;
 const POOL: u32 = 8;
 const POOLS: usize = 1 << 16;
 const INDEX: u32 = 24;
@@ -20,7 +18,6 @@ static WINDOWS: [AtomicUsize; POOLS] = [const { AtomicUsize::new(0) }; POOLS];
 static SIZES: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static WARMED: [AtomicU64; POOLS] = [const { AtomicU64::new(0) }; POOLS];
 static WARMING: RwLock<()> = RwLock::new(());
-static MOVING: RwLock<()> = RwLock::new(());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static WANT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static ONWARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
@@ -43,8 +40,7 @@ const SEEN_AT_ONCE: usize = 14;
 const NOT_SEEN: usize = 15;
 const SEEN_LATER: usize = 16;
 const NOT_REVEALED: usize = 17;
-const RETIRED: usize = 18;
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
 const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
@@ -124,7 +120,7 @@ pub(super) fn probe_card(um: &Um) -> bool {
     }
     unsafe { at.cast::<u64>().write_volatile(MARK) };
     let mut seen = 0u64;
-    let kept = um.show_as((um.anchor, 0), 0, K64, at as usize, HIDDEN)
+    let kept = um.show_as(um.anchor, 0, K64, at as usize, HIDDEN)
         && unsafe { crate::safecopy::copy((&raw mut seen).cast(), at.cast(), 8) }
         && seen == MARK
         && um.reveal(at as usize, K64);
@@ -465,17 +461,6 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         return None;
     }
     mark(at, len);
-    for (k, &e) in was.iter().enumerate() {
-        if e & KEPT != 0 {
-            unsafe {
-                mem::VirtualFree(
-                    (at + k * K64) as *mut c_void,
-                    K64,
-                    mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER,
-                )
-            };
-        }
-    }
     let kind = |k: usize| (was[k] & (BOUND | REAL) == BOUND | REAL, wanted(first + k));
     let mut ok = true;
     let mut k = 0;
@@ -571,8 +556,6 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         }
         if e & (BOUND | REAL) == BOUND | REAL {
             uncount(NOW_REAL);
-        }
-        if e & BOUND != 0 && e & (REAL | KEPT) != 0 {
             ok &= unsafe {
                 mem::VirtualFree(
                     (at + k * K64) as *mut c_void,
@@ -622,7 +605,7 @@ fn make(entry: u64, base: usize) -> bool {
         .pools
         .get(id)
         .and_then(|pool| pool.as_ref())
-        .map(|pool| (pool.memory, if pool.paged { pool.window } else { 0 }));
+        .map(|pool| pool.memory);
     let Some(memory) = memory else {
         return false;
     };
@@ -645,56 +628,24 @@ fn make(entry: u64, base: usize) -> bool {
     true
 }
 
-pub(super) fn moving() -> std::sync::RwLockWriteGuard<'static, ()> {
-    MOVING.write().unwrap_or_else(|e| e.into_inner())
-}
-
 pub(crate) fn materialize(at: usize) -> bool {
     if at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
     let page = at >> 16;
-    let mut still = None;
-    let (entry, kept) = loop {
-        let entry = lock(page);
-        if entry & (BOUND | EAGER) != BOUND {
-            unlock(page, entry);
-            return false;
-        }
-        if entry & REAL != 0 {
-            unlock(page, entry);
-            return true;
-        }
-        let kept = entry & KEPT != 0;
-        if (kept && entry & ZAPPED == 0) || still.is_some() {
-            break (entry, kept);
-        }
+    let entry = lock(page);
+    if entry & (BOUND | EAGER) != BOUND {
         unlock(page, entry);
-        still = Some(MOVING.read().unwrap_or_else(|e| e.into_inner()));
-    };
-    let made = if kept {
-        let mut old = 0;
-        unsafe {
-            mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_READWRITE, &mut old)
-                != 0
-        }
-    } else {
-        make(entry, page << 16)
-    };
-    if made && still.is_some() {
-        unsafe { ((page << 16) as *const u8).read_volatile() };
+        return false;
     }
-    unlock(
-        page,
-        if made {
-            (entry | REAL) & !(KEPT | ZAPPED)
-        } else {
-            entry
-        },
-    );
+    if entry & REAL != 0 {
+        unlock(page, entry);
+        return true;
+    }
+    let made = make(entry, page << 16);
+    unlock(page, if made { entry | REAL } else { entry });
     if made {
         count(NOW_REAL, 1);
-        super::residency::touched(at);
     } else if COUNTS[NOT_MADE].fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::warn!(
             at = format_args!("{at:#x}"),
@@ -703,45 +654,6 @@ pub(crate) fn materialize(at: usize) -> bool {
         );
     }
     made
-}
-
-pub(crate) fn retire(at: usize) -> bool {
-    if at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
-        return false;
-    }
-    let page = at >> 16;
-    let entry = lock(page);
-    if entry & (BOUND | REAL | EAGER) != BOUND | REAL {
-        unlock(page, entry);
-        return false;
-    }
-    TABLE[page].store((entry & !REAL) | KEPT | BUSY, Ordering::Release);
-    let mut old = 0;
-    let kept = unsafe {
-        mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_NOACCESS, &mut old)
-    } != 0;
-    unlock(page, if kept { (entry & !REAL) | KEPT } else { entry });
-    if kept {
-        uncount(NOW_REAL);
-        count(RETIRED, 1);
-    }
-    kept
-}
-
-pub(super) fn moves(at: usize) {
-    if at >= SPACE.1 {
-        return;
-    }
-    let page = at >> 16;
-    let entry = lock(page);
-    unlock(
-        page,
-        if entry & (BOUND | KEPT) == BOUND | KEPT {
-            entry | ZAPPED
-        } else {
-            entry
-        },
-    );
 }
 
 pub(crate) fn each_pending(at: usize, len: usize, mut f: impl FnMut(usize)) {
