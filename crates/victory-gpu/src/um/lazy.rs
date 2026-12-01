@@ -274,12 +274,6 @@ pub(crate) fn pending(at: usize) -> bool {
     state(at) == Kind::Pending
 }
 
-/// Shown to the card because something it runs read it by address, and never
-/// touched by the CPU at this address (not retired either).
-pub(super) fn seen_untouched(at: usize) -> bool {
-    entry(at) & (BOUND | EAGER | REAL | KEPT | ZAPPED | SEEN) == BOUND | SEEN
-}
-
 pub(crate) fn touches(at: usize, len: usize) -> bool {
     if !ACTIVE.load(Ordering::Relaxed) || at >= SPACE.1 || len == 0 {
         return false;

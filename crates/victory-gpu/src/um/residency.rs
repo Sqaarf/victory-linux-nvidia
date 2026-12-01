@@ -38,7 +38,6 @@ const HEATED: usize = 8;
 const NOT_PLACED: usize = 9;
 const HELD_BACK: usize = 10;
 const FREE_MB: usize = 11;
-const UP_SEEN: usize = 12;
 
 struct Paged {
     window: usize,
@@ -73,7 +72,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -463,10 +462,6 @@ fn tick(ticks: u64) {
     let live = LIVE_VRAM.load(Ordering::Relaxed);
     let (mut up, mut cold, mut on_card): (Vec<Move>, Vec<Move>, Vec<Move>) = Default::default();
     let mut reached: Vec<Move> = Vec::new();
-    // Below the heat: pages the card has asked for by address (`lazy::want`,
-    // descriptors, records, mirrors, ranges of 64 MiB and more that `heat`
-    // leaves out) and the CPU never touched; they go up after the warm ones.
-    let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
     let mut retires = RETIRES;
     for (id, paged) in &pools {
@@ -494,19 +489,6 @@ fn tick(ticks: u64) {
             if age > 1 || hits < WARM {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-                }
-                if !combined
-                    && flags & (CROWDED | RETIRED | STRIKES) == 0
-                    && paged.quiet[index].load(Ordering::Relaxed) == 0
-                    && paged.views_of(index).next().is_some()
-                    && !touched_by_processor(paged, index)
-                    && paged.views_of(index).any(lazy::seen_untouched)
-                {
-                    seen.push(Move {
-                        id: *id,
-                        index,
-                        weight: 0,
-                    });
                 }
                 continue;
             }
@@ -583,10 +565,7 @@ fn tick(ticks: u64) {
             most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut budget) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
-        let warm = planned(up, most, true, UP, &mut budget) as usize;
-        if !seen.is_empty() {
-            planned(seen, most.saturating_sub(warm), true, UP_SEEN, &mut budget);
-        }
+        planned(up, most, true, UP, &mut budget);
     }
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
@@ -703,13 +682,12 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up, {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
         n[FREE_MB],
-        n[UP] + n[UP_SEEN],
-        n[UP_SEEN],
+        n[UP],
         n[DOWN_COLD],
         n[DOWN_ROOM],
         n[DOWN_TOUCHED],
