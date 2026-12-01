@@ -1342,6 +1342,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_MEMORY_CARD {
+            return crate::um::card_words()[dword as usize & 3];
+        }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
                 0 => 0,
@@ -1859,7 +1862,12 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                #[cfg(feature = "diagnostics")]
+                let readying = crate::clock::Instant::now();
+                let ready = self.memory_ready(list, t, compute, use_);
+                #[cfg(feature = "diagnostics")]
+                BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let Some(ready) = ready else {
                     once!(
                         "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
                     );
@@ -2410,6 +2418,7 @@ impl State {
                 continue;
             };
             crate::um::lazy::want(table as usize, group.max_dword as usize * 4 + 32);
+            crate::um::heat(table, u64::from(group.max_dword) * 4 + 32);
             made.push((
                 group.slot,
                 self.scan(list, c, group, table, direct as u32, compute),
@@ -2470,6 +2479,13 @@ impl State {
             let words = unsafe { (at as *const [u32; 4]).read_volatile() };
             if words[0] != crate::descriptor::VIEW_TAG {
                 continue;
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::residency::sampling()
+                && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
+                && let Some((start, len)) = crate::records::place(at)
+            {
+                crate::um::heat(start, len);
             }
             if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
                 let written = match kind {
@@ -3983,6 +3999,17 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(feature = "diagnostics")]
+        let began =
+            crate::pipeline::is_builder(self.pipeline as This).then(crate::clock::Instant::now);
+        self.dispatch_now(list, x, y, z, flags);
+        #[cfg(feature = "diagnostics")]
+        if let Some(began) = began {
+            builder_burst(began.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4020,7 +4047,12 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
+        #[cfg(feature = "diagnostics")]
+        let binding = crate::clock::Instant::now();
+        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        #[cfg(feature = "diagnostics")]
+        BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4030,12 +4062,16 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
+        let noting = crate::clock::Instant::now();
+        #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
+        #[cfg(feature = "diagnostics")]
+        BURST_PARTS[2].fetch_add(noting.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
@@ -6032,4 +6068,34 @@ mod record_hash_tests {
             assert_eq!(few.to_vec(), (0..n).map(|i| n - i).collect::<Vec<_>>());
         }
     }
+}
+
+#[cfg(feature = "diagnostics")]
+static BURST_PARTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+fn builder_burst(nanos: u64) {
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let was = FRAME.swap(frame, Ordering::Relaxed);
+    if was != frame {
+        let (n, spent) = (COUNT.swap(0, Ordering::Relaxed), NANOS.swap(0, Ordering::Relaxed));
+        let parts: [f64; 3] =
+            std::array::from_fn(|k| BURST_PARTS[k].swap(0, Ordering::Relaxed) as f64 / 1e6);
+        let waited = crate::memory::waited();
+        if n >= 500 {
+            tracing::info!(
+                "builder burst: frame {was}: {n} dispatches of the structure builder, {:.1} ms recording them ({:.1} binding in all the frame's dispatches, {:.1} of that making memory by address ready, {:.1} of that waiting for its lock; {:.1} noting them for diagnostics)",
+                spent as f64 / 1e6,
+                parts[0],
+                parts[1],
+                waited,
+                parts[2]
+            );
+        }
+    }
+    COUNT.fetch_add(1, Ordering::Relaxed);
+    NANOS.fetch_add(nanos, Ordering::Relaxed);
 }

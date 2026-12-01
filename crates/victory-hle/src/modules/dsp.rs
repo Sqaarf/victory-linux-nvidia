@@ -11,9 +11,12 @@
 //!
 //! The transforms themselves are not computed: the hardware takes impulse
 //! responses already in its own partitioned frequency-domain layout, which
-//! is not known. Outputs are silence, so reverb returns are dry.
-// shortcut: no convolution or block transform; outputs are zeros. Needs the
-// coprocessor's impulse response and spectrum layouts to do better.
+//! is not known. Short convolutions, like the phone speaker that carries
+//! callers' voices, pass their input through louder; every other output is
+//! silence, so reverb returns are dry.
+// shortcut: no convolution or block transform; short convolutions pass
+// through, the rest are zeros. Needs the coprocessor's impulse response and
+// spectrum layouts to do better.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -31,6 +34,8 @@ const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
+const PASS_IR_FLOATS: u32 = 0x1_0000;
+const PASS_GAIN: f32 = 5.0;
 
 pub(crate) struct Dsp {
     max_streams: u32,
@@ -61,6 +66,7 @@ pub(crate) struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    passes: bool,
     status: Box<Status>,
 }
 
@@ -147,12 +153,21 @@ pub(crate) extern "system" fn XDspActivate(
     if !valid(desc) {
         return E_INVALIDARG;
     }
-    let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
+    let (kind, options, frames, channels, ir_floats) = (
+        desc.kind,
+        desc.options,
+        desc.frames,
+        desc.channels,
+        desc.ir_floats,
+    );
+    let passes = kind == CONVOLUTION && ir_floats <= PASS_IR_FLOATS;
     tracing::debug!(
         kind,
         options,
         frames,
         channels,
+        ir_floats,
+        passes,
         "audio DSP stream activated"
     );
     {
@@ -166,8 +181,9 @@ pub(crate) extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
-        frames: desc.frames,
-        channels: desc.channels,
+        frames,
+        channels,
+        passes,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -195,7 +211,8 @@ pub(crate) extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+/// Completes the command at once: a short convolution passes its input
+/// through louder, any other output block is silence.
 pub(crate) extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +225,17 @@ pub(crate) extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        if stream.passes && !command.input.is_null() {
+            unsafe {
+                std::ptr::copy(command.input, command.output, samples);
+                for sample in std::slice::from_raw_parts_mut(command.output, samples) {
+                    *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
+                }
+            }
+        } else {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
@@ -284,7 +310,7 @@ mod tests {
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
-        assert!(output.iter().all(|&s| s == 0.0));
+        assert!(output.iter().all(|&s| s == 1.0));
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // Mono streams refuse stereo options; transforms are mono only.

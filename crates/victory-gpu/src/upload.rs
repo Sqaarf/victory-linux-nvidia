@@ -23,6 +23,8 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// Per block whether a request's memory starts there.
+    first: Vec<bool>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -98,12 +100,15 @@ impl Upload {
                 arenas.push(Arena {
                     at,
                     taken: vec![false; blocks],
+                    first: vec![false; blocks],
                 });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
+        arena.first[first..first + n].fill(false);
+        arena.first[first] = true;
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -129,7 +134,8 @@ impl Drop for Upload {
     }
 }
 
-/// The block handed out that holds `address`: its start and bytes (whole
+/// Of the request's memory that holds `address`, what lies from its block
+/// on: the block's start and the bytes to the end of that memory (whole
 /// [`BLOCK`]s).
 pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,8 +143,15 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
         .iter()
         .find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
     let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    if !arena.taken[first] {
+        return None;
+    }
+    let n = 1 + arena.taken[first + 1..]
+        .iter()
+        .zip(&arena.first[first + 1..])
+        .take_while(|(taken, first)| **taken && !**first)
+        .count();
+    Some((arena.at + first * BLOCK, n * BLOCK))
 }
 
 #[cfg(test)]

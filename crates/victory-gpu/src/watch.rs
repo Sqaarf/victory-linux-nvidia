@@ -1601,12 +1601,22 @@ fn touched(at: usize, rip: usize) -> bool {
     let run = crate::um::lazy::contiguous(page, 16 * BLOCK);
     let mut ahead = 0;
     for next in (page + BLOCK..page + run).step_by(BLOCK) {
-        if crate::um::lazy::pending(next) && touch(next) {
+        if crate::um::lazy::pending(next) && !crate::um::residency::watched(next) && touch(next) {
             ahead += 1;
         }
     }
     crate::um::lazy::touched_ahead(ahead);
     true
+}
+
+pub(crate) fn retire(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    let g = guards_shared();
+    if PROTECTED.any(first, last) || g.kernel.iter().any(|&(a, b)| a < last && first < b) {
+        return false;
+    }
+    crate::um::lazy::retire(at)
 }
 
 pub(crate) fn written_through(at: usize, len: usize) {

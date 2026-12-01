@@ -1577,7 +1577,9 @@ fn into_bound(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    let filled = match victory_gpu::um::lazy::linear(at, len) {
+    let window = victory_gpu::um::lazy::linear(at, len)
+        .filter(|&window| !victory_gpu::um::window_on_card(window, len));
+    let filled = match window {
         Some(window) => fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) }),
         None => {
             let mut data = vec![0; len];
@@ -1611,7 +1613,9 @@ fn into_pages(
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    if let Some(mut window) =
+        super::xmem::page_window(pages, offset, len).filter(|window| !window.on_card())
+    {
         match fill(window.bytes()) {
             Ok(n) if n <= len => super::xmem::pages_written(pages, offset, n),
             Ok(_) => return Err(E_INVALIDARG),

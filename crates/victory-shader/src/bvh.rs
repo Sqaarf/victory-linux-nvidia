@@ -24,8 +24,8 @@
 //! | 0-3 | triangle 0-3 of a triangle node |
 //! | 4 | box node, 16-bit floats (64 bytes) |
 //! | 5 | box node, 32-bit floats (128 bytes) |
-//! | 6 | instance: not read by the instruction |
-//! | 7 | procedural primitive: not read by the instruction |
+//! | 6 | instance: not read by the instruction, which returns no child |
+//! | 7 | procedural primitive: as an instance |
 //!
 //! # Box nodes
 //!
@@ -35,6 +35,9 @@
 //! 112-127 are not read). The result is the pointers of the children whose
 //! box the ray enters before its extent, nearest entry first when the
 //! descriptor enables box sorting (bit 63), and `0xffff_ffff` for the rest.
+//! An entry behind the origin counts as one at it. A box with a minimum
+//! above its maximum is never entered, whatever pointer its slot keeps: the
+//! title hides an instance by inverting its box in the parent.
 //!
 //! # Triangle nodes
 //!
@@ -51,9 +54,11 @@
 //! With the descriptor's triangle return mode set (bit 120) the result is
 //! the hit distance's numerator, its denominator, and the numerators of I
 //! and J over the same denominator, as floats. The denominator is positive
-//! for a triangle whose vertices run clockwise seen from the ray's origin
-//! in a left-handed coordinate system. A miss returns +infinity, 1.0, 0, 0.
-//! The ray's extent is not tested for triangles.
+//! for a triangle whose vertices, in the node's own order, run clockwise
+//! seen from the ray's origin in a left-handed coordinate system: the id
+//! byte moves the weights, not the facing. A miss returns an infinity with
+//! the denominator's sign for the distance's numerator, and the rest as
+//! computed. The ray's extent is not tested for triangles.
 //!
 //! # Where this comes from
 //!
@@ -62,11 +67,15 @@
 //! driver for this GPU family (box test and sorting network as there; the
 //! triangle test is the watertight one it uses, Woop, Benthin and Wald,
 //! JCGT 2013), and agree with what the title's own structure
-//! builder writes and its trace programs read. Not known from either: how
-//! the console rounds, which of two boxes entered at the same distance it
-//! returns first, and what it returns for a ray exactly through an edge
-//! (here: a hit in both triangles of the edge) or for kinds 6 and 7 (here:
-//! a triangle miss; the title's programs do not read it).
+//! builder writes and its trace programs read. Where that emulation and the
+//! instruction differ, the instruction is followed, as measured on a PC card
+//! of the family that still runs it (an RX 9070 XT, 758,216 rays over a
+//! structure of the title's and made-up triangles): inverted boxes, entries
+//! behind the origin, the order of the sorting network's exchanges (which
+//! decides between boxes entered at the same distance), a triangle's facing,
+//! what a miss returns, and kinds 6 and 7. Not known: how the console rounds
+//! (1 box in 100 at a box's very edge differs), and what it returns for a
+//! ray exactly through an edge (here: a hit in both triangles of the edge).
 
 /// The result dword for a box the ray misses, or a child that is not there.
 pub(crate) const NONE: u32 = 0xffff_ffff;
@@ -83,6 +92,10 @@ pub(crate) const RETURN_BARYCENTRICS: u32 = 1 << 24;
 /// Descriptor dword 3, bits 31:28: the descriptor's type, a ray-tracing
 /// structure.
 pub(crate) const DESCRIPTOR_TYPE: u32 = 8;
+/// Descriptor dword 3: the high bits of the last node the descriptor spans,
+/// counted in 64-byte nodes from its base (the low 32 are dword 2). Past it
+/// the instruction returns [`NONE`] for a pointer of any kind.
+pub(crate) const SIZE_HIGH: u32 = 0x3ff;
 
 #[cfg(test)]
 /// The ray as the instruction takes it.
@@ -132,8 +145,11 @@ pub(crate) fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> 
     match kind & 7 {
         4 => boxes(&children(words), &boxes16(words), ray, sort),
         5 => boxes(&children(words), &boxes32(words), ray, sort),
-        k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
-        _ => MISS.map(f32::to_bits),
+        k @ 0..=3 => {
+            let (vertices, i, j) = triangle_vertices(words, k);
+            triangle(&vertices, i, j, ray).map(f32::to_bits)
+        }
+        _ => [NONE; 4],
     }
 }
 
@@ -169,19 +185,15 @@ pub(crate) fn vertex_map(k: u32) -> u32 {
 }
 
 #[cfg(test)]
-/// The vertices of triangle `k` (0-3) of a triangle node, the first being
-/// the one neither barycentric weighs, then I's, then J's.
-pub(crate) fn triangle_vertices(words: &[u32; 28], k: u32) -> [[f32; 3]; 3] {
+/// The vertices of triangle `k` (0-3) of a triangle node in the node's
+/// order, and which of them barycentric I and J weigh.
+pub(crate) fn triangle_vertices(words: &[u32; 28], k: u32) -> ([[f32; 3]; 3], u32, u32) {
     let id = words[15] >> (8 * k);
-    let (i, j) = (id & 3, id >> 2 & 3);
-    // An id naming one vertex twice, or a vertex 3, is malformed; it reads
-    // what this arithmetic lands on (a vertex of the node), as the emitted
-    // code does.
-    let first = 3u32.wrapping_sub(i).wrapping_sub(j) & 3;
-    [first, i, j].map(|n| {
+    let vertices = [0, 1, 2].map(|n| {
         let vertex = (vertex_map(k) >> (4 * n) & 0xf) as usize;
         std::array::from_fn(|c| f32::from_bits(words[3 * vertex + c]))
-    })
+    });
+    (vertices, id & 3, id >> 2 & 3)
 }
 
 #[cfg(test)]
@@ -211,13 +223,19 @@ pub(crate) fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort:
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
         // the walk before them (DexNom/VIctory bc3cd4b0).
-        if children[n] != NONE && !b[0].is_nan() && leave >= enter.max(0.0) && enter < ray.extent {
+        let upright = (0..3).all(|a| b[a] <= b[3 + a]);
+        if children[n] != NONE
+            && !b[0].is_nan()
+            && upright
+            && leave >= enter.max(0.0)
+            && enter < ray.extent
+        {
             ids[n] = children[n];
-            distances[n] = enter;
+            distances[n] = enter.max(0.0);
         }
     }
     if sort {
-        for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
+        for (a, b) in SORT {
             if distances[b] < distances[a] {
                 distances.swap(a, b);
                 ids.swap(a, b);
@@ -227,17 +245,18 @@ pub(crate) fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort:
     ids
 }
 
-/// What a triangle the ray misses returns.
-pub(crate) const MISS: [f32; 4] = [f32::INFINITY, 1.0, 0.0, 0.0];
+/// The exchanges of the sorting network, in the instruction's order.
+pub(crate) const SORT: [(usize, usize); 5] = [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)];
 
 #[cfg(test)]
 /// The triangle test: the hit distance's numerator, the denominator, and
-/// the numerators of the weights of vertices 1 and 2; [`MISS`] otherwise.
+/// the numerators of the weights of vertices `i` and `j`; on a miss the
+/// numerator is an infinity with the denominator's sign.
 /// Watertight: the vertices are sheared so the ray runs along its largest
 /// axis, and the signs of the three edge functions decide, so a ray
 /// between two triangles that share an edge cannot miss both. Any NaN
 /// misses, and so does a triangle seen edge-on.
-pub(crate) fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
+pub(crate) fn triangle(p: &[[f32; 3]; 3], i: u32, j: u32, ray: &Ray) -> [f32; 4] {
     let d = ray.direction;
     let size = d.map(f32::abs);
     // The largest axis, and the other two in an order that keeps the
@@ -274,11 +293,21 @@ pub(crate) fn triangle(p: &[[f32; 3]; 3], ray: &Ray) -> [f32; 4] {
     let det = u + (v + w);
     let t = (u * az + v * bz) + w * cz;
     let ahead = det > 0.0 && t >= 0.0 || det < 0.0 && t <= 0.0;
-    if !(behind && before) && ahead {
-        [t, det, v, w]
+    // An id naming a vertex 3 is malformed; it reads the last weight, as the
+    // emitted code does.
+    let weight = |n: u32| match n {
+        0 => u,
+        1 => v,
+        _ => w,
+    };
+    let t = if !(behind && before) && ahead {
+        t
+    } else if det < 0.0 {
+        f32::NEG_INFINITY
     } else {
-        MISS
-    }
+        f32::INFINITY
+    };
+    [t, det, weight(i), weight(j)]
 }
 
 #[cfg(test)]
@@ -546,7 +575,9 @@ pub(crate) mod tests {
     /// The hit a result describes: distance, I, J, front face.
     fn hit(r: [u32; 4]) -> Option<(f32, f32, f32, bool)> {
         let [t, det, i, j] = r.map(f32::from_bits);
-        (t != f32::INFINITY).then(|| (t / det, i / det, j / det, det > 0.0))
+        (t / det)
+            .is_finite()
+            .then(|| (t / det, i / det, j / det, det > 0.0))
     }
 
     /// Clockwise seen from the origin looking down +z in a left-handed
@@ -578,26 +609,32 @@ pub(crate) mod tests {
     #[test]
     fn a_triangle_is_missed_beside_behind_and_edge_on() {
         let node = triangles(&TRIANGLE, 9);
-        let miss = MISS.map(f32::to_bits);
-        // Beside it.
+        let missed = |node: &[u32; 28], ray: &Ray| hit(intersect(node, 0, ray, true)).is_none();
+        // Beside it: an infinity with the denominator's sign, from either
+        // side.
         let ray = Ray::new([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
+        assert!(missed(&node, &ray));
+        let [t, det, ..] = intersect(&node, 0, &ray, true).map(f32::from_bits);
+        assert!(t == f32::INFINITY && det > 0.0);
+        let behind = Ray::new([3.0, 0.0, 10.0], [0.0, 0.0, -1.0], 100.0);
+        let [t, det, ..] = intersect(&node, 0, &behind, true).map(f32::from_bits);
+        assert!(t == f32::NEG_INFINITY && det < 0.0);
         // It lies behind the origin.
         let ray = Ray::new([0.0, 0.0, 6.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
+        assert!(missed(&node, &ray));
         // In its plane.
         let ray = Ray::new([-5.0, 0.0, 5.0], [1.0, 0.0, 0.0], 100.0);
-        assert_eq!(intersect(&node, 0, &ray, true), miss);
+        assert!(missed(&node, &ray));
         // A triangle with no area.
         let flat = triangles(&[[0.0, 0.0, 5.0], [1.0, 1.0, 5.0], [2.0, 2.0, 5.0]], 9);
         let ray = Ray::new([1.0, 1.0, 0.0], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&flat, 0, &ray, true), miss);
+        assert!(missed(&flat, &ray));
         // A vertex that is not a number, a direction of zero.
         let nan = triangles(&[[f32::NAN, 2.0, 5.0], TRIANGLE[1], TRIANGLE[2]], 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
-        assert_eq!(intersect(&nan, 0, &ray, true), miss);
+        assert!(missed(&nan, &ray));
         let still = Ray::new([0.0; 3], [0.0; 3], 100.0);
-        assert_eq!(intersect(&node, 0, &still, true), miss);
+        assert!(missed(&node, &still));
         // The extent is the program's to test: a far triangle is a hit.
         let short = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 1.0);
         assert!(hit(intersect(&node, 0, &short, true)).is_some());
@@ -640,18 +677,33 @@ pub(crate) mod tests {
     fn the_id_dword_says_which_vertices_the_weights_belong_to() {
         // What the title's builder does with an input triangle (a, b, c)
         // and an id byte: a at the vertex neither field names, b at I's,
-        // c at J's.
+        // c at J's. The facing is that of the node's own order: the input
+        // triangle's when the three are stored turned, the other when two
+        // of them are swapped.
         let [a, b, c] = TRIANGLE;
         let ray = Ray::new([0.5, -0.25, 0.0], [0.0, 0.0, 1.0], 100.0);
-        let plain = intersect(&triangles(&[a, b, c], 9), 0, &ray, true);
-        for (i, j) in [(1u32, 2u32), (2, 0), (0, 1), (2, 1), (0, 2), (1, 0)] {
+        let plain = hit(intersect(&triangles(&[a, b, c], 9), 0, &ray, true)).expect("a hit");
+        for (i, j, turned) in [
+            (1u32, 2u32, true),
+            (2, 0, true),
+            (0, 1, true),
+            (2, 1, false),
+            (0, 2, false),
+            (1, 0, false),
+        ] {
             let mut stored = [[0f32; 3]; 3];
             stored[(3 - i - j) as usize] = a;
             stored[i as usize] = b;
             stored[j as usize] = c;
             let node = triangles(&stored, i | j << 2);
-            assert_eq!(intersect(&node, 0, &ray, true), plain, "I {i} J {j}");
+            let found = hit(intersect(&node, 0, &ray, true)).expect("a hit");
+            assert_eq!(
+                found,
+                (plain.0, plain.1, plain.2, plain.3 == turned),
+                "I {i} J {j}"
+            );
         }
+        let plain = intersect(&triangles(&[a, b, c], 9), 0, &ray, true);
         // The higher bits of the byte (opaque and the like) change nothing.
         let node = triangles(&[a, b, c], 9 | 0x80);
         assert_eq!(intersect(&node, 0, &ray, true), plain);
@@ -681,15 +733,15 @@ pub(crate) mod tests {
         let node = triangles(&[a, b, c, d], 9 | (1 | 2 << 2) << 8);
         // Triangle 1 = node vertices (1, 3, 2) = (b, d, c) as vertices 0, 1, 2.
         let got = triangle_vertices(&node, 1);
-        assert_eq!(got, [b, d, c]);
+        assert_eq!(got, ([b, d, c], 1, 2));
     }
 
     #[test]
-    fn instances_and_procedural_nodes_return_a_triangle_miss() {
+    fn instances_and_procedural_nodes_return_no_child() {
         let node = triangles(&TRIANGLE, 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
         for k in [6, 7] {
-            assert_eq!(intersect(&node, k, &ray, true), MISS.map(f32::to_bits));
+            assert_eq!(intersect(&node, k, &ray, true), [NONE; 4]);
         }
     }
 
@@ -712,7 +764,7 @@ pub(crate) mod tests {
             r
         };
         let ray = Ray::new([0.25, -0.5, 0.0], [0.0625, 0.125, 1.0], 100.0);
-        let base = hit(triangle(&TRIANGLE, &ray).map(f32::to_bits)).expect("a hit");
+        let base = hit(triangle(&TRIANGLE, 1, 2, &ray).map(f32::to_bits)).expect("a hit");
         for axis in 0..3 {
             for flip in [false, true] {
                 let p = TRIANGLE.map(|v| turn(v, axis, flip));
@@ -721,7 +773,7 @@ pub(crate) mod tests {
                     turn(ray.direction, axis, flip),
                     100.0,
                 );
-                let h = hit(triangle(&p, &r).map(f32::to_bits)).expect("a hit");
+                let h = hit(triangle(&p, 1, 2, &r).map(f32::to_bits)).expect("a hit");
                 assert!((h.0 - base.0).abs() < 1e-5, "{axis} {flip}: {h:?} {base:?}");
                 assert!((h.1 - base.1).abs() < 1e-5 && (h.2 - base.2).abs() < 1e-5);
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");

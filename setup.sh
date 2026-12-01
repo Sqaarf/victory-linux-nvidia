@@ -34,8 +34,12 @@ fetch() {
 }
 
 source_of() {
-  local name=$1 url=$2 ref=$3 dir=$deps/$1 patch=$root/patches/$1.patch
-  local stamp="$ref $(sha256sum < "$patch")"
+  local name=$1 url=$2 ref=$3 dir=$deps/$1 patch=$root/patches/$1.patch sub
+  local subs=()
+  for sub in "$root/patches/$name".*.patch; do
+    if [ -f "$sub" ]; then subs+=("$sub"); fi
+  done
+  local stamp="$ref $(cat "$patch" ${subs[@]+"${subs[@]}"} | sha256sum)"
   if [ ! -d "$dir/.git" ]; then
     git init -q "$dir"
   fi
@@ -46,17 +50,21 @@ source_of() {
       git -C "$dir" remote add origin "$url"
   fi
   if [ "$(cat "$dir/.git/um-stamp" 2>/dev/null)" = "$stamp" ]; then return; fi
-  if [ -f "$dir/.git/um-patch" ] && ! git -C "$dir" diff HEAD | cmp -s - "$dir/.git/um-patch"; then
+  if [ -f "$dir/.git/um-patch" ] && [ "$(patched "$dir" | sha256sum)" != "$(sha256sum < "$dir/.git/um-patch")" ]; then
     echo "deps/$name has changes the patch does not: keep them with tools/patch.sh $name"
     exit 1
   fi
   echo "fetching $name $ref"
   git -C "$dir" fetch -q --depth 1 origin "$ref"
+  git -C "$dir" submodule -q foreach --recursive 'git reset -q --hard'
   git -C "$dir" reset -q --hard
   git -C "$dir" checkout -q --detach FETCH_HEAD
   git -C "$dir" submodule update -q --init --recursive --depth 1
   git -C "$dir" apply --index "$patch"
-  git -C "$dir" diff HEAD > "$dir/.git/um-patch"
+  for sub in ${subs[@]+"${subs[@]}"}; do
+    git -C "$dir/$(submodule_of "$dir" "$sub")" apply --index "$sub"
+  done
+  patched "$dir" > "$dir/.git/um-patch"
   echo "$stamp" > "$dir/.git/um-stamp"
 }
 

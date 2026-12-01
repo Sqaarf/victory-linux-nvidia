@@ -41,12 +41,16 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
+| `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
+| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `MUTE=1` | No sound |
 
 ## Patches
 
-`patches/` holds what changes in Mesa, vkd3d-proton and Wine. Edit under
+`patches/` holds what changes in Mesa, vkd3d-proton and Wine
+(`<name>.<submodule>.patch`: in a submodule of it). Edit under
 `deps/<name>`, rebuild with `./setup.sh <name>`, save with
 `tools/patch.sh <name>`.
 

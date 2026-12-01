@@ -3083,23 +3083,16 @@ impl HostHeap {
         {
             return false;
         }
-        let Some(host) = host() else {
-            return false;
-        };
         let _made = self.made.lock(to);
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1,
-                self.cpu(to),
-                self.cpu(from),
-                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            )
+        let Some(kept) = make_descriptor(&old, self.at(to), None, true) else {
+            return false;
         };
+        self.put(to);
         self.made.set(to, shown);
-        self.keep(to, self.kept_in(from));
+        self.keep(to, kept);
         true
     }
 

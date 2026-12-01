@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -11,6 +11,8 @@ use crate::inplace::Placed;
 
 mod cpu_reservation;
 pub mod lazy;
+pub(crate) mod residency;
+pub use residency::window_on_card;
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 
 const K64: usize = 64 << 10;
@@ -37,6 +39,11 @@ const READ_WRITE: u32 = 3;
 const ALIAS_SPACE: u32 = 0x8000_0000;
 const HIDDEN: u32 = 0x4000_0000;
 const REVEAL: u32 = 0x2000_0000;
+const NODE_TEST: u32 = 0x1000_0000;
+const PAGED: u32 = 0x0800_0000;
+const PLACE: u32 = 0x0400_0000;
+const ON_CARD: u32 = 0x0200_0000;
+const USAGE: u32 = 0x0100_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -183,7 +190,10 @@ static VRAM_HIGH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsiz
 
 struct Pool {
     vram: bool,
+    paged: bool,
+    card: bool,
     memory: u64,
+    window: usize,
     bytes: u64,
     views: u64,
     dead: bool,
@@ -192,7 +202,7 @@ struct Pool {
 
 struct State {
     pools: Vec<Option<Pool>>,
-    views: BTreeMap<usize, (usize, u32)>,
+    views: BTreeMap<usize, (usize, u32, u64)>,
     spans: BTreeMap<usize, usize>,
     cpu_spans: BTreeMap<usize, usize>,
     mirrors: BTreeMap<usize, (ID3D12Heap, ID3D12Resource, u64)>,
@@ -263,6 +273,7 @@ static MIRRORED: AtomicU64 = AtomicU64::new(0);
 static MIRROR_GPU: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 static MIRROR_BUFFER: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
 static MIRROR_HEAP: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+static CARD_WORDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SHOWN: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static CARD: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 // The alias ABI installs 4 KiB pages, including partial console (64 KiB)
@@ -285,6 +296,10 @@ fn mark_vram(at: usize, len: usize, set: bool) {
     let (a, b) = (at.max(SPACE.0), at.saturating_add(len).min(SPACE.1));
     if a >= b {
         return;
+    }
+    if set {
+        VRAM_LOW.fetch_min(a, Ordering::Relaxed);
+        VRAM_HIGH.fetch_max(b, Ordering::Relaxed);
     }
     for (i, mask) in pte_words(a, b) {
         if mask == u64::MAX {
@@ -375,6 +390,7 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
         0 => None,
         gpu => {
             lazy::want(at as usize, len as usize);
+            residency::heat(at as usize, len as usize);
             Some(gpu + (at - base))
         }
     }
@@ -483,7 +499,7 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     if at == 0 {
         return None;
     }
-    let (id, _) = pool(bytes as u64, card)?;
+    let (id, _) = pool(bytes as u64, card, false)?;
     if !alias(id, 0, bytes, at) {
         pool_gone(id);
         return None;
@@ -693,6 +709,172 @@ impl Um {
             .map(|(memory, window)| (memory, window, false))
     }
 
+    fn paged_memory(&self, bytes: u64, card: bool) -> Option<(usize, bool)> {
+        if card
+            && self.card_room(bytes)
+            && let Some(window) = self.paged(bytes, true)
+        {
+            LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+            return Some((window, true));
+        }
+        self.paged(bytes, false).map(|window| (window, false))
+    }
+
+    fn paged(&self, bytes: u64, card: bool) -> Option<usize> {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: std::ptr::null_mut(),
+            size: 0,
+            protection: PAGED | if card { ON_CARD } else { 0 },
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: K64 as u64,
+            size: bytes,
+        };
+        let mut out = std::ptr::null_mut();
+        let made = unsafe { (self.map2)(self.device, &info, &mut out) };
+        if made != 0 || out.is_null() {
+            tracing::warn!(
+                mb = bytes >> 20,
+                card,
+                result = made,
+                "unified memory: the driver gave no pool of pages"
+            );
+            return None;
+        }
+        Some(out as usize)
+    }
+
+    fn paged_gone(&self, window: usize) {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: window as *mut c_void,
+            size: 0,
+            protection: PAGED,
+        };
+        let info = UnmapInfo {
+            kind: MEMORY_UNMAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+        };
+        unsafe { (self.unmap2)(self.device, &info) };
+    }
+
+    fn place(&self, window: usize, offset: u64, len: usize, card: bool, later: bool) -> bool {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: std::ptr::null_mut(),
+            size: window as u64,
+            protection: PLACE | if card { ON_CARD } else { 0 } | if later { HIDDEN } else { 0 },
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset,
+            size: len as u64,
+        };
+        let mut out = std::ptr::null_mut();
+        unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
+    }
+
+    fn usage(&self) -> Option<(u64, u64)> {
+        let mut usage = [0u64; 4];
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: usage.as_mut_ptr().cast(),
+            size: 0,
+            protection: USAGE,
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        (unsafe { (self.map2)(self.device, &info, &mut out) } == 0).then_some((usage[0], usage[1]))
+    }
+
+    fn paging(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            if std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "0") {
+                tracing::info!("unified memory: VICTORY_PAGES=0, each pool stays where it starts");
+                return false;
+            }
+            let moves = self.pages_move();
+            if !moves {
+                tracing::warn!(
+                    "unified memory: the driver does not move single pages of title memory between the PC's memory and the card (an older RADV than setup.sh builds now): each pool stays where it starts"
+                );
+            }
+            moves
+        })
+    }
+
+    fn pages_move(&self) -> bool {
+        let Some(window) = self.paged(K64 as u64, false) else {
+            return false;
+        };
+        const MARK: u64 = 0x7061_6765_6d6f_7665;
+        unsafe { (window as *mut u64).write_volatile(MARK) };
+        let moved = self.place(window, 0, K64, true, false)
+            && unsafe { (window as *const u64).read_volatile() } == MARK
+            && self.place(window, 0, K64, false, true)
+            && self.place(0, 0, 0, false, false)
+            && unsafe { (window as *const u64).read_volatile() } == MARK
+            && self.usage().is_some();
+        self.paged_gone(window);
+        moved
+    }
+
+    fn free_pool(&self, pool: &Pool, id: usize) {
+        if pool.paged {
+            let card =
+                residency::closed(id).unwrap_or(if pool.card { pool.bytes } else { 0 });
+            LIVE_VRAM.fetch_sub(card, Ordering::Relaxed);
+            self.paged_gone(pool.window);
+        } else {
+            if pool.vram {
+                LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
+            }
+            unsafe { (self.free)(self.device, pool.memory, std::ptr::null()) };
+        }
+    }
+
+    fn card_room(&self, bytes: u64) -> bool {
+        let Some((_, room)) = self.vram else {
+            return false;
+        };
+        if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
+            static LEFT: AtomicU64 = AtomicU64::new(0);
+            let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::info!(
+                    mb = bytes >> 20,
+                    card_mb_for_title = room >> 20,
+                    times,
+                    "unified memory: write-combined title memory starts in RAM, the card's room for title memory is taken"
+                );
+            }
+            return false;
+        }
+        true
+    }
+
     fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
         let (kind, room) = self.vram?;
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
@@ -753,35 +935,62 @@ impl Um {
     }
 
     fn show(&self, memory: u64, offset: u64, len: usize, at: usize) -> bool {
-        self.show_as(memory, offset, len, at, READ_WRITE)
+        self.show_as((memory, 0), offset, len, at, READ_WRITE)
     }
 
     fn show_card(&self, memory: u64, len: usize, at: usize) -> bool {
-        self.show_as(memory, 0, len, at, 0)
+        self.show_as((memory, 0), 0, len, at, 0)
     }
 
     fn reveal(&self, at: usize, len: usize) -> bool {
-        self.show_as(self.anchor, 0, len, at, REVEAL)
+        self.show_as((self.anchor, 0), 0, len, at, REVEAL)
     }
 
-    fn show_as(&self, memory: u64, offset: u64, len: usize, at: usize, protection: u32) -> bool {
+    fn show_as(
+        &self,
+        (memory, paged): (u64, usize),
+        offset: u64,
+        len: usize,
+        at: usize,
+        protection: u32,
+    ) -> bool {
         let alias = AliasInfo {
             kind: MEMORY_ALIAS_INFO_RADV,
             next: std::ptr::null(),
             address: at as *mut c_void,
-            size: 0,
+            size: paged as u64,
             protection,
         };
         let info = MapInfo {
             kind: MEMORY_MAP_INFO,
             next: (&raw const alias).cast(),
             flags: 0,
-            memory,
+            memory: if paged != 0 { self.anchor } else { memory },
             offset,
             size: len as u64,
         };
         let mut out = std::ptr::null_mut();
         unsafe { (self.map2)(self.device, &info, &mut out) == 0 && out as usize == at }
+    }
+
+    fn tests_nodes(&self) -> bool {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: std::ptr::null_mut(),
+            size: 0,
+            protection: NODE_TEST,
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
     }
 
     fn declare(&self, at: usize, len: usize) -> bool {
@@ -822,6 +1031,52 @@ impl Um {
     }
 }
 
+/// Whether the driver says its card runs the console's ray-tracing node test
+/// and its shader compiler makes the instruction of the translator's
+/// operation for it (`victory_shader::emit::OP_BVH64_INTERSECT_RAY`). A
+/// driver that does not know the question turns it down.
+pub(crate) fn card_tests_nodes() -> bool {
+    get().is_some_and(Um::tests_nodes)
+}
+
+/// Where the card holds title memory, for a shader that runs the node test
+/// on it (`victory_shader::emit::USER_MEMORY_CARD`): the card's address of
+/// the first title byte it holds in 256-byte units (two dwords), that byte's
+/// title address in 64-byte nodes, and how many nodes follow it at the
+/// addresses the title's follow at. All 0 until the first mirror is made.
+pub(crate) fn card_words() -> [u32; 4] {
+    std::array::from_fn(|k| CARD_WORDS[k].load(Ordering::Acquire))
+}
+
+fn card_reaches(state: &State) {
+    let Some(&(_, _, first)) = state.mirrors.get(&0) else {
+        return;
+    };
+    let chunks = (0..)
+        .take_while(|&n| {
+            state
+                .mirrors
+                .get(&n)
+                .is_some_and(|&(_, _, gpu)| gpu == first + (n * STRIDE) as u64)
+        })
+        .count();
+    if chunks < state.mirrors.len() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                chunks,
+                mirrors = state.mirrors.len(),
+                "unified memory: a mirror does not follow the others on the card; the card's node test does not reach past them"
+            )
+        });
+    }
+    let end = (SPACE.0 + (chunks - 1) * STRIDE + CHUNK).min(SPACE.1);
+    CARD_WORDS[0].store((first >> 8) as u32, Ordering::Release);
+    CARD_WORDS[1].store((first >> 40) as u32 & 0xff, Ordering::Release);
+    CARD_WORDS[2].store((SPACE.0 >> 6) as u32, Ordering::Release);
+    CARD_WORDS[3].store(((end - SPACE.0) >> 6) as u32, Ordering::Release);
+}
+
 /// Title memory is the card's memory or the title does not run.
 pub fn require() {
     if get().is_none() {
@@ -832,9 +1087,15 @@ pub fn require() {
     }
 }
 
-pub fn pool(bytes: u64, combined: bool) -> Option<(u32, usize)> {
+pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
     let um = get()?;
-    let (memory, window, vram) = um.memory(bytes, combined)?;
+    let paged = paged && um.paging();
+    let (memory, window, vram) = if paged {
+        let (window, card) = um.paged_memory(bytes, combined)?;
+        (0, window, card)
+    } else {
+        um.memory(bytes, combined)?
+    };
     let mut state = um.state();
     let id = state
         .pools
@@ -843,8 +1104,11 @@ pub fn pool(bytes: u64, combined: bool) -> Option<(u32, usize)> {
         .unwrap_or(state.pools.len());
     let pool = Some(Pool {
         memory,
+        window,
+        paged,
         bytes,
-        vram,
+        vram: vram && !paged,
+        card: vram && paged,
         views: 0,
         dead: false,
         places: Vec::new(),
@@ -855,6 +1119,9 @@ pub fn pool(bytes: u64, combined: bool) -> Option<(u32, usize)> {
         state.pools[id] = pool;
     }
     STATS[if vram { 1 } else { 0 }].fetch_add(bytes, Ordering::Relaxed);
+    if paged && residency::takes(id, bytes) {
+        residency::opened(id, window, bytes, vram, combined);
+    }
     lazy::pool_opened(id, window, bytes);
     tracing::debug!(
         id,
@@ -873,6 +1140,45 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         return None;
     }
     let bytes = pool.bytes;
+    if pool.paged {
+        residency::combined(id as usize);
+        if pool.card || !um.card_room(bytes) {
+            return None;
+        }
+        drop(state);
+        let window = um.paged(bytes, true)?;
+        let mut state = um.state();
+        let Some(pool) = state
+            .pools
+            .get_mut(id as usize)
+            .and_then(Option::as_mut)
+            .filter(|pool| pool.paged && !pool.card && !pool.dead && pool.views == 0)
+        else {
+            drop(state);
+            um.paged_gone(window);
+            return None;
+        };
+        let old = std::mem::replace(&mut pool.window, window);
+        pool.card = true;
+        drop(state);
+        STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        let closed = lazy::pool_closing(id as usize);
+        let tracked = residency::closed(id as usize).is_some();
+        um.paged_gone(old);
+        drop(closed);
+        LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
+        if tracked {
+            residency::opened(id as usize, window, bytes, true, true);
+        }
+        lazy::pool_opened(id as usize, window, bytes);
+        tracing::info!(
+            id,
+            mb = bytes >> 20,
+            "unified memory: a pool of physical pages starts on the card, the title maps it write-combined"
+        );
+        return Some(window);
+    }
     let (memory, window) = um.card_memory(bytes)?;
     let old = std::mem::replace(&mut pool.memory, memory);
     pool.vram = true;
@@ -902,16 +1208,12 @@ pub fn pool_gone(id: u32) {
     pool.dead = true;
     card(pool);
     if pool.views == 0 {
-        let memory = pool.memory;
-        let was_vram = pool.vram;
-        let bytes = pool.bytes;
-        state.pools[id as usize] = None;
+        let gone = state.pools[id as usize].take();
         drop(state);
-        if was_vram {
-            LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
-        }
         let _closed = lazy::pool_closing(id as usize);
-        unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+        if let Some(pool) = gone {
+            um.free_pool(&pool, id as usize);
+        }
     }
 }
 
@@ -934,11 +1236,12 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     if offset + len as u64 > pool.bytes {
         return false;
     }
-    let memory = pool.memory;
+    let from = (pool.memory, if pool.paged { pool.window } else { 0 });
     let vram = pool.vram;
+    let paged = pool.paged;
     forget(um, &mut state, at, len);
     state.touched(at, len);
-    let shown = um.show_as(memory, offset, len, at, protection);
+    let shown = um.show_as(from, offset, len, at, protection);
     if !shown {
         crate::texture::ledger::hidden(at, len);
         return false;
@@ -953,9 +1256,12 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
             tracing::info!(start = at, bytes = len, physical = id, "IBS card map");
         }
     }
+    if paged {
+        residency::shown(id as usize, offset, len, at);
+    }
     want_visible(&state, at, len);
     let first = state.views.is_empty();
-    state.views.insert(at, (len, id));
+    state.views.insert(at, (len, id, offset));
     if first {
         let spans: Vec<(usize, usize)> = state.spans.iter().map(|(&at, &len)| (at, len)).collect();
         for (at, len) in spans {
@@ -987,18 +1293,20 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         .chain(state.views.range(at + 1..end).map(|(base, _)| *base))
         .collect();
     for base in hit {
-        let Some((bytes, id)) = state.views.remove(&base) else {
+        let Some((bytes, id, offset)) = state.views.remove(&base) else {
             continue;
         };
         let mut pieces = 0;
         let mut left: [Option<(usize, usize)>; 2] = [None; 2];
         if base < at {
-            state.views.insert(base, (at - base, id));
+            state.views.insert(base, (at - base, id, offset));
             left[0] = Some((base, at - base));
             pieces += 1;
         }
         if base + bytes > end {
-            state.views.insert(end, (base + bytes - end, id));
+            state
+                .views
+                .insert(end, (base + bytes - end, id, offset + (end - base) as u64));
             left[1] = Some((end, base + bytes - end));
             pieces += 1;
         }
@@ -1007,6 +1315,9 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         let Some(Some(pool)) = state.pools.get_mut(id as usize) else {
             continue;
         };
+        if pool.paged {
+            residency::hidden(id as usize, offset + (from - base) as u64, to - from, from);
+        }
         if pool.vram {
             mark(&CARD, from, to - from, false);
             mark_vram(from, to - from, false);
@@ -1019,13 +1330,11 @@ fn forget(um: &Um, state: &mut State, at: usize, len: usize) {
         }
         pool.views = pool.views + pieces - 1;
         if pool.dead && pool.views == 0 {
-            let memory = pool.memory;
-            if pool.vram {
-                LIVE_VRAM.fetch_sub(pool.bytes, Ordering::Relaxed);
-            }
-            state.pools[id as usize] = None;
+            let gone = state.pools[id as usize].take();
             let _closed = lazy::pool_closing(id as usize);
-            unsafe { (um.free)(um.device, memory, std::ptr::null()) };
+            if let Some(pool) = gone {
+                um.free_pool(&pool, id as usize);
+            }
         }
     }
 }
@@ -1172,11 +1481,11 @@ pub(crate) struct Home {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn home(at: usize) -> Option<Home> {
     let state = get()?.state();
-    let (&base, &(len, pool)) = state.views.range(..=at).next_back()?;
+    let (&base, &(len, pool, _)) = state.views.range(..=at).next_back()?;
     if at >= base + len {
         return None;
     }
-    let vram = state.pools.get(pool as usize)?.as_ref()?.vram;
+    let vram = state.pools.get(pool as usize)?.as_ref()?.vram || resident(at & !(K64 - 1), K64);
     let span = state
         .spans
         .range(..=at)
@@ -1193,7 +1502,7 @@ pub(crate) fn pools() -> Vec<(usize, u64, bool, bool, u64, u64)> {
     };
     let state = um.state();
     let mut shown = vec![(0u64, 0u64); state.pools.len()];
-    for &(len, pool) in state.views.values() {
+    for &(len, pool, _) in state.views.values() {
         if let Some(s) = shown.get_mut(pool as usize) {
             s.0 += 1;
             s.1 += len as u64;
@@ -1317,6 +1626,7 @@ fn mirror_piece(state: &mut State, chunk: usize) -> Option<()> {
             }
             crate::records::mirrored(chunk, &buffer, bytes as u64);
             state.mirrors.insert(chunk, (heap, buffer, gpu));
+            card_reaches(state);
             Some(())
         }
         Err(error) => {
@@ -1453,6 +1763,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     })
 }
 
+pub(crate) fn heat(at: u64, len: u64) {
+    residency::heat(at as usize, len as usize);
+}
+
+pub(crate) fn heat_from(at: usize, len: usize) {
+    residency::heat(at, len.min(2 << 20));
+}
+
 pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
     (
         STATS[0].load(Ordering::Relaxed),
@@ -1482,6 +1800,9 @@ pub(crate) fn line() -> Option<String> {
     };
     let [skipped, partial, misses, read] = crate::texture::version_counts();
     if let Some(line) = lazy::line() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = residency::line() {
         tracing::info!("{line}");
     }
     Some(format!(

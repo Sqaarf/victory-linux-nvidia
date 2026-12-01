@@ -853,6 +853,34 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
+pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> {
+    let lane_ops: Vec<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| {
+            block
+                .insts
+                .iter()
+                .any(|i| matches!(i.name(), "v_writelane_b32" | "v_readlane_b32"))
+        })
+        .map(|(b, _)| b)
+        .collect();
+    if lane_ops.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (d, region) in lane_regions(st)? {
+        if st.wave_any.get(d).copied().flatten().is_none() {
+            continue;
+        }
+        if lane_ops.iter().any(|&b| region[b]) {
+            out.push(d);
+        }
+    }
+    Some(out)
+}
+
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
 pub(super) fn needs_every_lane(what: &str) -> bool {
@@ -1981,15 +2009,32 @@ thread_local! {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
+/// wave, the view heap's limit, where the raw twins of its views start,
+/// what it writes for the console's own hardware, and whether the card runs
+/// the ray-tracing node test.
+pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
+        u32::from(host_bvh()),
     ]
+}
+
+static HOST_BVH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's card runs the console's ray-tracing
+/// node test itself, and reads title memory at its own addresses for it
+/// ([`super::shader::USER_MEMORY_CARD`]).
+pub fn set_host_bvh(on: bool) {
+    HOST_BVH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the node test is translated to the card's own instruction
+/// ([`set_host_bvh`]).
+pub fn host_bvh() -> bool {
+    HOST_BVH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9805,8 +9850,14 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
-            let a = self.at(h, a, 4 * n);
+            let start = self.s.m.bin(c, Bin::Add, addr, off);
+            // The console checks each dword against the record's size: a
+            // load that runs past its end still reads the dwords before
+            // the end (a whole-load clamp read them all as 0 and tore the
+            // faces, lobomfz/VIctory-xmem#18). The first dword places the
+            // load; the later ones read 0 when out of the record.
+            let a = self.at(h, start, 4);
+            let len = self.based.get(&h).and_then(|&(_, len)| len);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -9818,7 +9869,15 @@ impl<'a> Lower<'a> {
             );
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
-                out.push(self.as_int(x));
+                let mut x = self.as_int(x);
+                if let (Some(len), true) = (len, k > 0) {
+                    let reach = self.s.m.i32(4 * k + 3);
+                    let end = self.s.m.bin(c, Bin::Add, start, reach);
+                    let inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, inside, x, zero);
+                }
+                out.push(x);
             }
         }
         out

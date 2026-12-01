@@ -133,6 +133,8 @@ const STRETCH: u64 = 128 << 20;
 const STRETCHES: usize = 1 << 10;
 const STRETCH_TOP: usize = COPIES as usize - 1 - card::LIMIT;
 const CELL: u64 = crate::um::CELL as u64 / PAGE;
+const WALKED: usize = 1 << 14;
+const WALKED_FOR: u64 = 900;
 
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -220,6 +222,12 @@ struct Held {
     theirs: bool,
 }
 
+struct Walked {
+    len: u64,
+    frame: u64,
+    built: bool,
+}
+
 /// A packed structure the builder came to.
 struct Packed {
     /// The frame it last did.
@@ -268,6 +276,10 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    named: Box<[u64]>,
+    walked: HashMap<u64, Walked>,
+    walked_order: Vec<u64>,
+    walked_sweep: usize,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -365,6 +377,10 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            named: vec![0; (1 << 37) / PAGE as usize / 64].into_boxed_slice(),
+            walked: HashMap::new(),
+            walked_order: Vec::new(),
+            walked_sweep: 0,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -645,6 +661,15 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        if victory_shader::emit::host_bvh() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    at = format_args!("{:#x}", page * PAGE),
+                    "title memory by address: a page is held outside title memory; the card's node test reads the title's own bytes there, not what shaders store in the copy"
+                )
+            });
+        }
         let card = if crate::um::resident((page * PAGE) as usize, PAGE as usize)
             && crate::um::covers(page * PAGE, PAGE)
         {
@@ -719,6 +744,68 @@ impl Memory {
             self.packed
                 .get(&address)
                 .is_some_and(|p| p.header == u64::from_le_bytes(header))
+        }
+    }
+
+    fn structure_len(&self, address: u64) -> Option<u64> {
+        if address & 0xFF != 0 || !crate::um::covers(address, 8) {
+            return None;
+        }
+        let mut header = [0u8; 8];
+        crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
+        let header = u64::from_le_bytes(header);
+        let (version, nodes) = (header as u32, header >> 32);
+        let len = (nodes + 1) * 64;
+        (version & 0xFFFF == 6 && nodes > 0 && len <= PACKED).then_some(len)
+    }
+
+    fn walks(&mut self, address: u64, built: bool) {
+        let frame = self.frame;
+        if let Some(walked) = self.walked.get_mut(&address) {
+            walked.frame = frame;
+            walked.built |= built;
+            return;
+        }
+        if self.walked.len() >= WALKED {
+            return;
+        }
+        let len = VIEW;
+        crate::um::heat(address, len);
+        self.walked.insert(address, Walked { len, frame, built });
+        self.walked_order.push(address);
+    }
+
+    fn warm(&mut self) {
+        for (&address, packed) in &self.packed {
+            crate::um::heat(address, packed.len);
+        }
+        for _ in 0..self.walked_order.len().div_ceil(SWEEP) {
+            self.walked_sweep = (self.walked_sweep + 1) % self.walked_order.len();
+            let address = self.walked_order[self.walked_sweep];
+            let len = self.structure_len(address);
+            let frame = self.frame;
+            let keep = match self.walked.get_mut(&address) {
+                Some(walked) => {
+                    if let Some(len) = len {
+                        walked.len = len;
+                        if walked.built {
+                            walked.frame = frame;
+                        }
+                    }
+                    walked.frame + WALKED_FOR >= frame
+                }
+                None => false,
+            };
+            if !keep {
+                self.walked.remove(&address);
+                self.walked_order.swap_remove(self.walked_sweep);
+                if self.walked_order.is_empty() {
+                    break;
+                }
+            }
+        }
+        for (&address, walked) in &self.walked {
+            crate::um::heat(address, walked.len);
         }
     }
 
@@ -1204,14 +1291,18 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        let mut seen = std::collections::HashSet::new();
         for &word in words {
-            if word & 0xFF == 0
-                && (1 << 32..1 << 37).contains(&word)
-                && seen.insert(word / PAGE)
-                && self.map(word / PAGE)
-            {
-                let page = word / PAGE;
+            if word & 0xFF != 0 || !(1 << 32..1 << 37).contains(&word) {
+                continue;
+            }
+            // Once a frame: a page that is there stays, and is taken once.
+            let page = word / PAGE;
+            let (at, bit) = ((page / 64) as usize, 1u64 << (page % 64));
+            if self.named[at] & bit != 0 {
+                continue;
+            }
+            self.named[at] |= bit;
+            if self.map(page) {
                 self.bring(page, page + 1);
             }
         }
@@ -1440,11 +1531,18 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    #[cfg(feature = "diagnostics")]
+    let waiting = crate::clock::Instant::now();
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    #[cfg(feature = "diagnostics")]
+    WAITED.fetch_add(
+        waiting.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if LET_GO_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let ranges = std::mem::take(&mut *LET_GO.lock().unwrap_or_else(|e| e.into_inner()));
         m.let_go(ranges);
@@ -1467,12 +1565,14 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.named.fill(0);
         let timed = crate::texture::action_memory::on().then(crate::clock::Instant::now);
         m.take_faults();
         if let Some(at) = timed {
             crate::texture::action_memory::add(11, at.elapsed().as_micros() as u64);
         }
         m.look_again();
+        m.warm();
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
@@ -1518,6 +1618,9 @@ pub(crate) fn ready(
     }
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        if list.first_use(usize::MAX - (3 << 26) - (at / PAGE) as usize) {
+            m.walks(at, builds && written.contains(&at));
+        }
         // (Several structures to a page.)
         let mut packed = false;
         if builds
@@ -1659,6 +1762,14 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+#[cfg(feature = "diagnostics")]
+static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn waited() -> f64 {
+    WAITED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of

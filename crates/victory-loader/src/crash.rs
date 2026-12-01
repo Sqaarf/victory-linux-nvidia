@@ -24,7 +24,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadStackLimits, TerminateProcess,
+};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -132,6 +134,20 @@ pub fn report_crashes() {
     // ours and calls `report_unhandled` first.
     unsafe {
         AddVectoredExceptionHandler(0, Some(handler));
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
+pub fn end_on_crash() {
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        unsafe {
+            report_unhandled(info);
+            let code = (*(*info).ExceptionRecord).ExceptionCode as u32;
+            TerminateProcess(GetCurrentProcess(), code);
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    unsafe {
         SetUnhandledExceptionFilter(Some(filter));
     }
 }

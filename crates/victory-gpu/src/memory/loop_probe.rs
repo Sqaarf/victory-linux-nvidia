@@ -129,6 +129,39 @@ fn dump(frame: u64, nth: u64, at: u64) {
                 }
             }
             tracing::info!(target: "victory_gpu::trace", frame, nth, "loop probe pages (address:entry:buffer:small):{text}");
+            let node = at & !63;
+            let mut bytes = [0u8; 64];
+            crate::host::copy_mapped(bytes.as_mut_ptr(), node as *const u8, 64, false);
+            let words: Vec<String> = bytes
+                .chunks_exact(4)
+                .map(|w| format!("{:x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                .collect();
+            let packed = memory
+                .packed
+                .iter()
+                .find(|(start, p)| (**start..**start + p.len).contains(&node))
+                .map(|(start, p)| (format!("{start:#x}"), p.len, p.frame));
+            let built = memory
+                .dump
+                .built
+                .range(..=node)
+                .next_back()
+                .map(|(start, seen)| (format!("{start:#x}"), *seen));
+            tracing::info!(
+                target: "victory_gpu::trace",
+                frame,
+                nth,
+                node = format_args!("{node:#x}"),
+                entry = format_args!("{:#x}", unsafe { memory.entry(node >> 16).read() }),
+                lazy = ?crate::um::lazy::state(node as usize),
+                covered = crate::um::covers(node, 64),
+                shown = crate::um::holds(node as usize, 64),
+                committed = crate::texture::committed(node as *const u8, 64),
+                ?packed,
+                ?built,
+                title = %words.join(","),
+                "loop probe node: what the title has where the walk stopped"
+            );
         }
     }
     let mut bytes = vec![0u8; BYTES];

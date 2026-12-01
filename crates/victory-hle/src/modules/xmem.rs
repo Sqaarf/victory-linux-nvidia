@@ -237,7 +237,7 @@ fn combined_at(at: usize) -> bool {
 }
 
 fn back(at: usize, size: usize, combined: bool) {
-    let Some((id, _)) = victory_gpu::um::pool(size as u64, combined) else {
+    let Some((id, _)) = victory_gpu::um::pool(size as u64, combined, combined) else {
         tracing::warn!(
             at = format_args!("{at:#x}"),
             size,
@@ -638,7 +638,7 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let Some((id, window)) = victory_gpu::um::pool(size as u64, false) else {
+    let Some((id, window)) = victory_gpu::um::pool(size as u64, false, true) else {
         victory_gpu::um::refuse();
         tracing::warn!(
             mb = size >> 20,
@@ -809,6 +809,10 @@ pub(crate) struct PageWindow {
 }
 
 impl PageWindow {
+    pub(crate) fn on_card(&self) -> bool {
+        victory_gpu::um::window_on_card(self.at, self.len)
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         // SAFETY: bytes of the pool's view, which the section holds, ours
         // alone as far as the runtime goes (other views alias them, as the

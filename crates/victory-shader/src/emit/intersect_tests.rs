@@ -404,7 +404,7 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     // Rays at every triangle: aimed inside, at an edge, at a vertex, past
     // it, from both sides, along each axis.
     for &(n, kind) in &triangle_nodes {
-        let p = bvh::triangle_vertices(&s.node(n), kind);
+        let (p, ..) = bvh::triangle_vertices(&s.node(n), kind);
         let at = |w: [f32; 3]| -> [f32; 3] {
             std::array::from_fn(|a| w[0] * p[0][a] + w[1] * p[1][a] + w[2] * p[2][a])
         };

@@ -93,6 +93,7 @@ mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 mod lower;
+mod node_probe;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -127,7 +128,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, set_host_bvh, set_host_max_wave,
+    set_host_rdna, set_thread_max_wave,
+};
+pub use node_probe::{
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
+    node_probe_node,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -135,7 +141,8 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
+    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
+    USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
@@ -539,6 +546,30 @@ pub(crate) fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if native.stage == HwStage::Cs {
+        let splits = lower::lane_op_splits(p, st).unwrap_or_default();
+        if !splits.is_empty() {
+            let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+            let halves = native.wave64 && lower::host_max_wave() == 32;
+            match widen(c, native, p, &splits, why) {
+                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                    if why {
+                        eprintln!("LANE-OPS {} branches taken wave-wide", splits.len());
+                    }
+                    return Ok(shader);
+                }
+                other => eprintln!(
+                    "victory-shader: lane writes/reads by number kept per lane ({} branches, blocks {splits:?}): {}; lanes the branches leave out lose those writes",
+                    splits.len(),
+                    match &other {
+                        Ok((_, w)) => format!("needs wave {w:?}"),
+                        Err(e) => e.to_string(),
+                    }
+                ),
+            }
+            lower::take_needs();
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -693,7 +724,7 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -729,6 +760,7 @@ fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    seed: &[usize],
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -747,9 +779,20 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if !seed.is_empty() {
+            let more: Vec<usize> = lower::lane_op_splits(p, &st)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| !wide.contains(b))
+                .collect();
+            if !more.is_empty() {
+                wide.extend(more);
+                continue;
+            }
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();

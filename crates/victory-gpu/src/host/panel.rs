@@ -1,14 +1,23 @@
 //! Live translucent rounded-corner TrueType statistics HUD (`VICTORY_PANEL=1` or
-//! `VICTORY_PANEL=compact`; `F3` hides/shows, `Shift+F3` toggles compact mode).
+//! `VICTORY_PANEL=compact`).
+//!
+//! Hotkeys (only while the game window has focus):
+//! - `F3` (tap): hide / show.
+//! - `Shift+F3`: toggle compact mode.
+//! - `F3` held + arrow key: move to the corner in that direction (no wrap-around).
+//! - `F3` held + `+`/`=` or `-` (main row or keypad): one size step up or down
+//!   (one pixel of character width: about 7-12 %, the same on both axes).
+//! - `F3` held + `0`: back to the default scale (`VICTORY_PANEL_SCALE`, else 1).
 //!
 //! Renders real anti-aliased monospace TrueType text (`DejaVu Sans Mono` via GDI
-//! into a 32-bit memory DIB) and alpha-blends it at the **top-left** corner of
-//! the swapchain backbuffer with an analytical SDF rounded rectangle, hairline
-//! border, and smoked-glass translucent backdrop (~76% opacity).
+//! into a 32-bit memory DIB) and alpha-blends it into a corner of the swapchain
+//! backbuffer with an analytical SDF rounded rectangle, hairline border, and
+//! smoked-glass translucent backdrop (~76% opacity). Every text slot is
+//! measured: a value that would not fit is drawn tighter instead of cut.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -21,7 +30,10 @@ use windows::core::{PCSTR, PCWSTR, s, w};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ADD, VK_DOWN, VK_F3, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -36,10 +48,21 @@ const MODE_HIDDEN: u8 = 0;
 const MODE_FULL: u8 = 1;
 const MODE_COMPACT: u8 = 2;
 
-const FULL_SIZE: (u32, u32) = (576, 212);
-const COMPACT_SIZE: (u32, u32) = (324, 52);
-const MARGIN_LEFT: i32 = 12;
-const MARGIN_TOP: i32 = 10;
+/// Layout size in units. One unit is a sixth of a regular-font character's
+/// width on both axes, so the panel always scales evenly.
+const FULL_SIZE: (u32, u32) = (660, 216);
+const COMPACT_SIZE: (u32, u32) = (420, 66);
+/// Gap to both screen edges of whichever corner the panel sits in.
+const MARGIN: i32 = 12;
+/// Character width in pixels, the panel's size, from smallest to largest.
+const ADVANCE_MIN: i32 = 5;
+const ADVANCE_MAX: i32 = 48;
+/// Presents a replaced HUD's resources are kept for before release, so no
+/// in-flight command list still reads them.
+const RETIRE_AFTER: u32 = 64;
+
+const CORNER_RIGHT: u8 = 1;
+const CORNER_BOTTOM: u8 = 2;
 
 const BG_R: u8 = 14;
 const BG_G: u8 = 16;
@@ -113,12 +136,24 @@ fn asked_scale() -> f64 {
     })
 }
 
-fn thirds_for(height: u32) -> i32 {
+/// The resolution-only panel scale in thirds, as before the scale hotkeys:
+/// `VICTORY_PANEL_SCALE` included, never below 1.
+fn base_thirds(height: u32) -> i32 {
     ((f64::from(height) / 900.0 * asked_scale() * 3.0).round() as i32).clamp(3, 18)
 }
 
-fn scaled(v: i32, thirds: i32) -> i32 {
-    (v * thirds * 2 + 3).div_euclid(6)
+/// Default character width in pixels for this output height: six units at
+/// the resolution scale (10 px at 1440p).
+fn base_advance(height: u32) -> i32 {
+    base_thirds(height) * 2
+}
+
+/// Character width in pixels the panel is drawn at: the default plus the
+/// `F3` +/- steps, one pixel each.
+fn advance_for(height: u32) -> i32 {
+    let base = base_advance(height);
+    BASE_ADVANCE.store(base, Ordering::Relaxed);
+    (base + SCALE_STEPS.load(Ordering::Relaxed)).clamp(ADVANCE_MIN, ADVANCE_MAX)
 }
 
 fn mode_cell() -> &'static AtomicU8 {
@@ -138,36 +173,135 @@ fn last_visible_cell() -> &'static AtomicU8 {
     })
 }
 
-fn poll_hotkeys() {
-    static DOWN: AtomicBool = AtomicBool::new(false);
+/// `CORNER_RIGHT | CORNER_BOTTOM` bits; 0 is top-left.
+static CORNER: AtomicU8 = AtomicU8::new(0);
+
+/// `F3` +/- steps from the default size, one pixel of character width each.
+static SCALE_STEPS: AtomicI32 = AtomicI32::new(0);
+/// The last default character width, to keep the steps within range.
+static BASE_ADVANCE: AtomicI32 = AtomicI32::new(10);
+
+#[derive(Clone, Copy)]
+enum Chord {
+    Left,
+    Right,
+    Up,
+    Down,
+    Grow,
+    Shrink,
+    Reset,
+}
+
+/// Keys that act while `F3` is held. `+` shares a key with `=` on US-style
+/// layouts (`VK_OEM_PLUS` either way); the keypad keys work too.
+const CHORDS: [(u16, Chord); 10] = [
+    (VK_LEFT, Chord::Left),
+    (VK_RIGHT, Chord::Right),
+    (VK_UP, Chord::Up),
+    (VK_DOWN, Chord::Down),
+    (VK_OEM_PLUS, Chord::Grow),
+    (VK_ADD, Chord::Grow),
+    (VK_OEM_MINUS, Chord::Shrink),
+    (VK_SUBTRACT, Chord::Shrink),
+    (b'0' as u16, Chord::Reset),
+    (VK_NUMPAD0, Chord::Reset),
+];
+
+fn key_down(vk: u16) -> bool {
     // SAFETY: plain Windows key-state query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return;
-    }
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+fn foreground_is_ours() -> bool {
     let mut process = 0;
     // SAFETY: plain foreground-window query.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    if process != std::process::id() {
-        return;
-    }
-    // SAFETY: plain modifier query.
-    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
-    let cur = mode_cell().load(Ordering::Relaxed);
-    if shift {
-        let next = if cur == MODE_COMPACT {
-            MODE_FULL
-        } else {
-            MODE_COMPACT
-        };
-        mode_cell().store(next, Ordering::Relaxed);
-        last_visible_cell().store(next, Ordering::Relaxed);
-    } else if cur == MODE_HIDDEN {
+    process == std::process::id()
+}
+
+fn show() {
+    if mode_cell().load(Ordering::Relaxed) == MODE_HIDDEN {
         let restore = last_visible_cell().load(Ordering::Relaxed);
         mode_cell().store(restore, Ordering::Relaxed);
-    } else {
-        last_visible_cell().store(cur, Ordering::Relaxed);
-        mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
+    }
+}
+
+fn apply(chord: Chord) {
+    let corner = CORNER.load(Ordering::Relaxed);
+    let steps = SCALE_STEPS.load(Ordering::Relaxed);
+    let base = BASE_ADVANCE.load(Ordering::Relaxed);
+    let step = |d: i32| {
+        let next = (steps + d).clamp(ADVANCE_MIN - base, ADVANCE_MAX - base);
+        SCALE_STEPS.store(next, Ordering::Relaxed);
+    };
+    match chord {
+        Chord::Left => CORNER.store(corner & !CORNER_RIGHT, Ordering::Relaxed),
+        Chord::Right => CORNER.store(corner | CORNER_RIGHT, Ordering::Relaxed),
+        Chord::Up => CORNER.store(corner & !CORNER_BOTTOM, Ordering::Relaxed),
+        Chord::Down => CORNER.store(corner | CORNER_BOTTOM, Ordering::Relaxed),
+        Chord::Grow => step(1),
+        Chord::Shrink => step(-1),
+        Chord::Reset => SCALE_STEPS.store(0, Ordering::Relaxed),
+    }
+}
+
+/// `F3` state between frames. A plain `F3` tap hides / shows on release, so
+/// that holding it for a chord does not also toggle the panel.
+#[derive(Default)]
+struct Hotkeys {
+    f3: bool,
+    chorded: bool,
+    held: u16,
+}
+
+impl Hotkeys {
+    fn poll(&mut self) {
+        if !foreground_is_ours() {
+            *self = Hotkeys::default();
+            return;
+        }
+        let f3 = key_down(VK_F3);
+        let mut held = 0u16;
+        for (i, &(vk, _)) in CHORDS.iter().enumerate() {
+            if key_down(vk) {
+                held |= 1 << i;
+            }
+        }
+        let pressed = held & !self.held;
+        self.held = held;
+
+        if f3 && !self.f3 {
+            self.chorded = false;
+            if key_down(VK_SHIFT) {
+                let next = if mode_cell().load(Ordering::Relaxed) == MODE_COMPACT {
+                    MODE_FULL
+                } else {
+                    MODE_COMPACT
+                };
+                mode_cell().store(next, Ordering::Relaxed);
+                last_visible_cell().store(next, Ordering::Relaxed);
+                self.chorded = true;
+            }
+        }
+        if f3 && pressed != 0 {
+            for (i, &(_, chord)) in CHORDS.iter().enumerate() {
+                if pressed & (1 << i) != 0 {
+                    apply(chord);
+                }
+            }
+            show();
+            self.chorded = true;
+        }
+        if !f3 && self.f3 && !self.chorded {
+            let cur = mode_cell().load(Ordering::Relaxed);
+            if cur == MODE_HIDDEN {
+                show();
+            } else {
+                last_visible_cell().store(cur, Ordering::Relaxed);
+                mode_cell().store(MODE_HIDDEN, Ordering::Relaxed);
+            }
+        }
+        self.f3 = f3;
     }
 }
 
@@ -334,6 +468,116 @@ fn gpu_name(host: &Host) -> String {
     }
 }
 
+/// The CPU's brand string (CPUID leaves `0x8000_0002..=4`), without the
+/// trademark marks, ` Processor` and Intel's ` CPU @ <clock>` tail.
+fn cpu_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::__cpuid;
+            #[allow(unused_unsafe)]
+            // SAFETY: CPUID exists on every x86-64 CPU.
+            let max = unsafe { __cpuid(0x8000_0000) }.eax;
+            if max >= 0x8000_0004 {
+                let mut bytes = Vec::with_capacity(48);
+                for leaf in 0x8000_0002u32..=0x8000_0004 {
+                    #[allow(unused_unsafe)]
+                    // SAFETY: leaf checked against the highest extended leaf.
+                    let r = unsafe { __cpuid(leaf) };
+                    for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+                        bytes.extend_from_slice(&reg.to_le_bytes());
+                    }
+                }
+                let raw = String::from_utf8_lossy(&bytes).replace('\0', " ");
+                let mut name = raw
+                    .replace("(R)", "")
+                    .replace("(TM)", "")
+                    .replace("(tm)", "");
+                if let Some(at) = name.find(" CPU @") {
+                    name.truncate(at);
+                }
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = name.strip_suffix(" Processor").unwrap_or(&name).to_owned();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        "Unknown CPU".to_owned()
+    })
+}
+
+/// `AMD Ryzen 7 9800X3D 8-Core` -> `AMD Ryzen 7 9800X3D` (compact line).
+fn short_cpu(name: &str) -> &str {
+    match name.rsplit_once(' ') {
+        Some((head, last)) if last.ends_with("-Core") => head,
+        _ => name,
+    }
+}
+
+/// `AMD Radeon RX 9070 XT (RADV GFX1201)` -> `RX 9070 XT (RADV GFX1201)`.
+fn short_gpu(name: &str) -> &str {
+    [
+        "AMD Radeon ",
+        "NVIDIA GeForce ",
+        "Intel Arc ",
+        "Intel(R) Arc(TM) ",
+    ]
+    .iter()
+    .find_map(|p| name.strip_prefix(p))
+    .unwrap_or(name)
+}
+
+/// A counter that stays within six characters: `21914`, `148k`, `12.8M`.
+fn count(n: u64) -> String {
+    if n < 100_000 {
+        n.to_string()
+    } else if n < 10_000_000 {
+        format!("{}k", (n + 500) / 1000)
+    } else {
+        format!("{:.1}M", n as f64 / 1e6)
+    }
+}
+
+/// What renders the title's frame below the output size, and at what scale.
+struct Upscaler {
+    scale: f32,
+    name: &'static str,
+    short: &'static str,
+}
+
+impl Upscaler {
+    /// The title's render size for `output`, as it computes it (truncated).
+    fn render_size(&self, output: [u32; 2]) -> [u32; 2] {
+        output.map(|v| (v as f32 * self.scale) as u32)
+    }
+}
+
+/// From the switches the loader applies: `VICTORY_FSR_4K` (FSR 4 to 4K at its
+/// preset's scale), else the title's own upscaler at `VICTORY_RENDER_SCALE`
+/// (0.5 to 1.0; 2/3 without it, the title's Series X default).
+fn upscaler() -> &'static Upscaler {
+    static IT: OnceLock<Upscaler> = OnceLock::new();
+    IT.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
+        let fsr = |scale, name, short| Upscaler { scale, name, short };
+        match var("VICTORY_FSR_4K").as_deref() {
+            Some("quality") => fsr(2.0 / 3.0, "FSR 4 Quality", "FSR4 Q"),
+            Some("balanced") => fsr(1.0 / 1.7, "FSR 4 Balanced", "FSR4 B"),
+            Some("performance") => fsr(0.5, "FSR 4 Performance", "FSR4 P"),
+            _ => Upscaler {
+                scale: var("VICTORY_RENDER_SCALE")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|s| (0.5..=1.0).contains(s))
+                    .unwrap_or(2.0 / 3.0),
+                name: "Built in",
+                short: "Built in",
+            },
+        }
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
@@ -380,6 +624,8 @@ struct Snapshot {
     hitches_10s: usize,
     last_hitch: Option<(f64, u64)>,
     output_size: [u32; 2],
+    render_size: [u32; 2],
+    upscaler: &'static Upscaler,
     mode_tag: String,
     proc_cpu_pct: f64,
     proc_cores: f64,
@@ -388,6 +634,7 @@ struct Snapshot {
     dropped: u64,
     overlay_us: f64,
     adapter: String,
+    cpu: &'static str,
     vram_used: u64,
     vram_budget: u64,
     shared_used: u64,
@@ -417,8 +664,9 @@ struct GdiSurface {
     w: u32,
     h: u32,
     wide: i32,
-    tall: i32,
-    thirds: i32,
+    /// Width in pixels of ten regular-font characters; a unit is a sixth of
+    /// a character on both axes.
+    ten_chars: i32,
     dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
@@ -467,16 +715,75 @@ fn make_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
     }
 }
 
+fn text_width(dc: HDC, font: HFONT, s: &[u16]) -> i32 {
+    let mut size = windows::Win32::Foundation::SIZE::default();
+    // SAFETY: valid memory DC and font.
+    unsafe {
+        let _ = SelectObject(dc, font.into());
+        let _ = GetTextExtentPoint32W(dc, s, &mut size);
+    }
+    size.cx
+}
+
+/// A regular font whose characters are `advance` pixels wide (DejaVu Sans
+/// Mono's are 0.602 em, rounded by GDI), its em height and the width of ten
+/// characters. Falls back to the nearest it found for another face.
+fn font_for_advance(dc: HDC, face: PCWSTR, advance: i32) -> (HFONT, i32, i32) {
+    let ten: Vec<u16> = "0000000000".encode_utf16().collect();
+    let mut height = (advance * 1000 + 301) / 602;
+    let mut tried: Option<(HFONT, i32, i32)> = None;
+    for _ in 0..4 {
+        let font = make_font(height, FW_NORMAL.0 as i32, face);
+        let ten_chars = text_width(dc, font, &ten).max(10);
+        let got = (ten_chars + 5) / 10;
+        let better = tried
+            .as_ref()
+            .is_none_or(|t| (got - advance).abs() < ((t.2 + 5) / 10 - advance).abs());
+        if better {
+            if let Some((old, _, _)) = tried.replace((font, height, ten_chars)) {
+                // SAFETY: a font this function made and no DC holds selected.
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        if got == advance {
+            break;
+        }
+        height += if got < advance { 1 } else { -1 };
+    }
+    tried.expect("one font was made")
+}
+
+/// Head box width in units: fits "999.9 FPS  9999.9 ms" in the head font.
+const HEAD_W: i32 = 156;
+const BADGE_X: i32 = 171;
+
 impl GdiSurface {
-    fn new(wide: u32, tall: u32, thirds: i32) -> Option<Self> {
-        let w = scaled(wide as i32, thirds) as u32;
-        let h = scaled(tall as i32, thirds) as u32;
+    fn new(wide: u32, tall: u32, advance: i32) -> Option<Self> {
         // SAFETY: self-contained GDI memory DC + top-down 32-bit BGRA DIB section.
         unsafe {
             let dc = CreateCompatibleDC(None);
             if dc.is_invalid() {
                 return None;
             }
+            let face = w!("DejaVu Sans Mono");
+            let (font_reg, em, ten_chars) = font_for_advance(dc, face, advance);
+            let font_bold = make_font(em, FW_BOLD.0 as i32, face);
+            let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
+            let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
+            let (w, h) = (unit(wide), unit(tall));
+            let free = || {
+                let _ = DeleteObject(font_head.into());
+                let _ = DeleteObject(font_bold.into());
+                let _ = DeleteObject(font_reg.into());
+                let _ = DeleteDC(dc);
+            };
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -490,24 +797,23 @@ impl GdiSurface {
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                free();
+                return None;
+            };
             if bits.is_null() {
                 let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(dc);
+                free();
                 return None;
             }
             let old_bmp = SelectObject(dc, bmp.into());
-            let face = w!("DejaVu Sans Mono");
-            let font_head = make_font(scaled(12, thirds), FW_BOLD.0 as i32, face);
-            let font_bold = make_font(scaled(10, thirds), FW_BOLD.0 as i32, face);
-            let font_reg = make_font(scaled(10, thirds), FW_NORMAL.0 as i32, face);
             let _ = SetBkMode(dc, TRANSPARENT);
             Some(Self {
                 w,
                 h,
                 wide: wide as i32,
-                tall: tall as i32,
-                thirds,
+                ten_chars,
                 dc,
                 bmp,
                 old_bmp,
@@ -519,38 +825,59 @@ impl GdiSurface {
         }
     }
 
+    /// Units (six per regular character, on both axes) to pixels.
     fn px(&self, v: i32) -> i32 {
-        scaled(v, self.thirds)
+        (v * self.ten_chars * 2 + 60).div_euclid(120)
     }
 
-    fn fill_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32, col: COLORREF) {
+    fn fill_px(&self, r: RECT, col: COLORREF) {
         // SAFETY: valid memory DC owned by `self`.
         unsafe {
             let brush = CreateSolidBrush(col);
-            let r = RECT {
-                left: self.px(x0),
-                top: self.px(y0),
-                right: self.px(x1),
-                bottom: self.px(y1),
-            };
             FillRect(self.dc, &r, brush);
             let _ = DeleteObject(brush.into());
         }
     }
 
-    fn text(&self, font: HFONT, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) {
+    fn fill_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32, col: COLORREF) {
+        self.fill_px(
+            RECT {
+                left: self.px(x0),
+                top: self.px(y0),
+                right: self.px(x1),
+                bottom: self.px(y1),
+            },
+            col,
+        );
+    }
+
+    /// Draw `s` in a slot `max_w` units wide; returns the drawn width in
+    /// units. Text that is too long is first drawn with tighter character
+    /// spacing (up to a third of a character each), and cut with "..." only
+    /// past that.
+    fn text(&self, font: HFONT, x: i32, y: i32, max_w: i32, s: &str, col: COLORREF) -> i32 {
         let mut wide: Vec<u16> = s.encode_utf16().collect();
         if wide.is_empty() {
-            return;
+            return 0;
         }
+        let left = self.px(x);
+        let avail = self.px(x + max_w) - left;
+        let need = text_width(self.dc, font, &wide);
+        let n = wide.len() as i32;
+        let squeeze = if need > avail {
+            ((need - avail + n - 1) / n).min((self.ten_chars / 30).max(1))
+        } else {
+            0
+        };
         // SAFETY: valid memory DC and font owned by `self`.
         unsafe {
             let _ = SelectObject(self.dc, font.into());
             let _ = SetTextColor(self.dc, col);
+            SetTextCharacterExtra(self.dc, -squeeze);
             let mut r = RECT {
-                left: self.px(x),
+                left,
                 top: self.px(y),
-                right: self.px(x + max_w),
+                right: left + avail,
                 bottom: self.px(y + 20),
             };
             DrawTextW(
@@ -559,22 +886,27 @@ impl GdiSurface {
                 &mut r,
                 DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
+            SetTextCharacterExtra(self.dc, 0);
         }
+        let drawn = (need - squeeze * n).min(avail);
+        (drawn * 60 + self.ten_chars - 1) / self.ten_chars
     }
 
     fn section(&self, x: i32, y: i32, col_w: i32, title: &str) {
         let mid_y = y + 5;
         self.fill_rect(x, mid_y, x + 6, mid_y + 1, COL_RULE);
-        self.text(self.font_bold, x + 9, y, col_w - 11, title, COL_TEXT);
-        let after = x + 11 + (title.len() as i32) * 6 + 3;
+        let used = self.text(self.font_bold, x + 9, y, col_w - 11, title, COL_TEXT);
+        let after = x + 9 + used + 4;
         if after < x + col_w - 3 {
             self.fill_rect(after, mid_y, x + col_w - 3, mid_y + 1, COL_RULE);
         }
     }
 
+    /// Label (12 characters) and value (the rest of the column, 22
+    /// characters at the full panel's 210-unit columns).
     fn kv(&self, x: i32, y: i32, col_w: i32, label: &str, val: &str, col: COLORREF) {
-        let val_x = x + 68;
-        self.text(self.font_reg, x + 3, y, 64, label, COL_DIM);
+        let val_x = x + 75;
+        self.text(self.font_reg, x + 3, y, 70, label, COL_DIM);
         self.text(
             self.font_reg,
             val_x,
@@ -585,24 +917,8 @@ impl GdiSurface {
         );
     }
 
-    fn paint(&self, s: &Snapshot, mode: u8) {
-        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-        let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
-        self.fill_rect(0, 0, self.wide, self.tall, COL_BG);
-
-        let head = format!("{:5.1} FPS  {:4.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, 136, &head, fps_col(s.fps));
-        let badge = format!(
-            "VIctory | {}  {}x{}  FG:OFF",
-            s.mode_tag, s.output_size[0], s.output_size[1]
-        );
-        self.text(self.font_bold, 146, 7, self.wide - 154, &badge, COL_CYAN);
-
-        let gx = 9;
-        let gy = 21;
-        let bars_max = if mode == MODE_COMPACT { 100 } else { 96 };
+    fn graph(&self, s: &Snapshot, gx: i32, gy: i32, bars_max: usize, gh: i32) -> i32 {
         let gw = (bars_max as i32) * 3;
-        let gh = 14;
         self.fill_rect(gx, gy, gx + gw, gy + gh, COL_TRACK);
         self.fill_rect(gx, gy + gh / 2, gx + gw, gy + gh / 2 + 1, COL_RULE);
         let skip = s.bars_ms.len().saturating_sub(bars_max);
@@ -621,16 +937,81 @@ impl GdiSurface {
             };
             self.fill_rect(bx, gy + gh - bh, bx + 2, gy + gh, col);
         }
+        gw
+    }
 
-        if mode == MODE_COMPACT {
-            let vram_pct = if s.vram_budget > 0 {
-                s.vram_used as f64 * 100.0 / s.vram_budget as f64
+    fn paint(&self, s: &Snapshot, mode: u8) {
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+        let compact = mode == MODE_COMPACT;
+        self.fill_px(
+            RECT {
+                left: 0,
+                top: 0,
+                right: self.w as i32,
+                bottom: self.h as i32,
+            },
+            COL_BG,
+        );
+
+        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
+        self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
+        // The size the title renders at, the output size, and what scales it;
+        // just the size when it renders at the output size.
+        let sizes = |upscaler: &str| {
+            let [ow, oh] = s.output_size;
+            let [rw, rh] = s.render_size;
+            if s.render_size == s.output_size {
+                format!("{ow}x{oh} [Native]")
             } else {
-                0.0
-            };
-            let gpu_busy = (s.ms - (s.c[1] / 1e3).min(s.ms)).max(0.0);
+                format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
+            }
+        };
+        let badge = if compact {
+            format!("{} | FG:OFF", sizes(s.upscaler.short))
+        } else {
+            format!(
+                "VIctory {} | {} | {} | FG:OFF",
+                env!("VICTORY_BUILD"),
+                s.mode_tag,
+                sizes(s.upscaler.name)
+            )
+        };
+        self.text(
+            self.font_bold,
+            BADGE_X,
+            7,
+            self.wide - BADGE_X - 9,
+            &badge,
+            COL_CYAN,
+        );
+
+        let vram_pct = if s.vram_budget > 0 {
+            s.vram_used as f64 * 100.0 / s.vram_budget as f64
+        } else {
+            0.0
+        };
+        let gpu_idle = (s.c[1] / 1e3).min(s.ms);
+        let gpu_busy = (s.ms - gpu_idle).max(0.0);
+        let hitch_col = if s.hitches_10s == 0 {
+            COL_GREEN
+        } else {
+            COL_RED
+        };
+
+        if compact {
+            let gw = self.graph(s, 9, 21, 100, 14);
+            let rx = 9 + gw + 6;
+            self.text(
+                self.font_reg,
+                rx,
+                22,
+                self.wide - rx - 9,
+                &format!("{} hitch", s.hitches_10s),
+                hitch_col,
+            );
             let strip = format!(
-                "1% {:.1} | S {:.0} G {:.0}ms | V {:.1}/{:.0}G ({:.0}%) | R {:.1}G",
+                "1% {:.1} | S {:.0} G {:.0}ms | V {:.1}/{:.1}G {:.0}% | R {:.1}G",
                 s.low_1pct_fps,
                 s.c[0] / 1e3,
                 gpu_busy,
@@ -640,18 +1021,34 @@ impl GdiSurface {
                 gb(s.working_bytes)
             );
             self.text(self.font_reg, 9, 38, self.wide - 18, &strip, COL_TEXT);
+            let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
+            self.text(self.font_reg, 9, 51, self.wide - 18, &hw, COL_DIM);
             return;
         }
 
+        // ── Hardware line: CPU, GPU, RAM ──
+        let mut x = 9;
+        for (label, value) in [
+            ("CPU", s.cpu.to_owned()),
+            ("GPU", s.adapter.clone()),
+            ("RAM", format!("{:.1} GB", gb(s.sys_total))),
+        ] {
+            let room = self.wide - 9 - x;
+            if room < 30 {
+                break;
+            }
+            self.text(self.font_reg, x, 21, 24, label, COL_DIM);
+            x += 24;
+            let used = self.text(self.font_reg, x, 21, room - 24, &value, COL_TEXT);
+            x += used + 18;
+        }
+
+        let gx = 9;
+        let gw = self.graph(s, gx, 35, 96, 14);
         let right_x = gx + gw + 10;
-        let hitch_col = if s.hitches_10s == 0 {
-            COL_GREEN
-        } else {
-            COL_RED
-        };
         let hitch_s = match s.last_hitch {
             Some((hms, ago)) => format!(
-                "1% {:4.1}  Hitches: {} ({:.0}ms {}s)",
+                "1% {:4.1}  Hitches: {} ({:.0}ms, {}s ago)",
                 s.low_1pct_fps, s.hitches_10s, hms, ago
             ),
             None => format!(
@@ -662,15 +1059,15 @@ impl GdiSurface {
         self.text(
             self.font_reg,
             right_x,
-            22,
+            36,
             self.wide - right_x - 9,
             &hitch_s,
             hitch_col,
         );
 
-        let top_y = 40;
+        let top_y = 55;
         let row_h = 12;
-        let col_w = 182;
+        let col_w = 210;
         let c1 = 9;
         let c2 = c1 + col_w + 6;
         let c3 = c2 + col_w + 6;
@@ -707,7 +1104,7 @@ impl GdiSurface {
             r(4),
             col_w,
             "Dropped",
-            &format!("{} draws", s.dropped),
+            &format!("{} draws", count(s.dropped)),
             if s.dropped == 0 { COL_GREEN } else { COL_AMBER },
         );
 
@@ -717,7 +1114,7 @@ impl GdiSurface {
             r(7),
             col_w,
             "VIctory",
-            &format!("{:.0}% ({:.1}c)", s.proc_cpu_pct, s.proc_cores),
+            &format!("{:.0}% ({:.1} cores)", s.proc_cpu_pct, s.proc_cores),
             pct_col(s.proc_cpu_pct, 65.0, 85.0),
         );
         self.kv(
@@ -749,7 +1146,7 @@ impl GdiSurface {
             r(11),
             col_w,
             "xmem pool",
-            &format!("V{:.1}G R{:.1}G", gb(s.um_vram), gb(s.um_ram)),
+            &format!("V {:.1} GB  R {:.1} GB", gb(s.um_vram), gb(s.um_ram)),
             COL_GREEN,
         );
         self.text(
@@ -757,26 +1154,31 @@ impl GdiSurface {
             c1 + 3,
             r(12) + 1,
             col_w,
-            "Shift+F3 compact  F3 hide",
+            "F3 hide  Shift+F3 compact",
+            COL_DIM,
+        );
+        self.text(
+            self.font_reg,
+            c3 + 3,
+            r(12) + 1,
+            col_w,
+            "F3+Arrows move  F3+ +/-/0 size",
             COL_DIM,
         );
 
         // ── Column 2: GPU & VRAM ──
-        let gpu_idle = (s.c[1] / 1e3).min(s.ms);
-        let gpu_busy = (s.ms - gpu_idle).max(0.0);
         self.section(c2, r(0), col_w, "GPU");
-        self.kv(c2, r(1), col_w, "Device", &s.adapter, COL_TEXT);
         self.kv(
             c2,
-            r(2),
+            r(1),
             col_w,
             "Draws",
-            &format!("{:.0}/f", s.c[9]),
+            &format!("{}/f", count(s.c[9] as u64)),
             COL_TEXT,
         );
         self.kv(
             c2,
-            r(3),
+            r(2),
             col_w,
             "GPU / Wait",
             &format!("{:.1} / {:.1} ms", gpu_busy, s.c[3] / 1e3),
@@ -784,7 +1186,7 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(4),
+            r(3),
             col_w,
             "Prep / Tex",
             &format!("{:.1} / {:.1} ms", s.c[4] / 1e3, s.c[6] / 1e3),
@@ -792,7 +1194,7 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(5),
+            r(4),
             col_w,
             "Transfers",
             &format!("{:.1} MB/f up", mb(s.c[8] as u64 + s.c[7] as u64)),
@@ -800,10 +1202,14 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(6),
+            r(5),
             col_w,
             "xmem maps",
-            &format!("{} direct / {} refused", s.um_inplace, s.um_refused),
+            &format!(
+                "{} direct / {} ref",
+                count(s.um_inplace),
+                count(s.um_refused)
+            ),
             if s.um_refused == 0 {
                 COL_GREEN
             } else {
@@ -811,15 +1217,10 @@ impl GdiSurface {
             },
         );
 
-        let vram_pct = if s.vram_budget > 0 {
-            s.vram_used as f64 * 100.0 / s.vram_budget as f64
-        } else {
-            0.0
-        };
-        self.section(c2, r(8), col_w, "GPU Memory");
+        self.section(c2, r(7), col_w, "GPU Memory");
         self.kv(
             c2,
-            r(9),
+            r(8),
             col_w,
             "VRAM",
             &format!(
@@ -832,7 +1233,7 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(10),
+            r(9),
             col_w,
             "Shared GPU",
             &format!("{:.2} GB", gb(s.shared_used)),
@@ -840,7 +1241,7 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(11),
+            r(10),
             col_w,
             "RT / Tex",
             &format!("{:.2} / {:.2} GB", gb(s.vram_rt), gb(s.vram_tex)),
@@ -848,7 +1249,7 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(12),
+            r(11),
             col_w,
             "Buf / BVH",
             &format!("{:.2} / {:.2} GB", gb(s.vram_buf), gb(s.vram_bvh)),
@@ -856,10 +1257,10 @@ impl GdiSurface {
         );
         self.kv(
             c2,
-            r(13),
+            r(12),
             col_w,
             "Tex queue",
-            &format!("{} due / {} wait", s.tex_q_due, s.tex_q_wait),
+            &format!("{} due / {} wait", count(s.tex_q_due), count(s.tex_q_wait)),
             if s.tex_q_due > 400 {
                 COL_AMBER
             } else {
@@ -874,7 +1275,7 @@ impl GdiSurface {
             r(1),
             col_w,
             "Tex alive",
-            &format!("{} handles", s.tex_alive_n),
+            &format!("{} handles", count(s.tex_alive_n)),
             COL_TEXT,
         );
         self.kv(
@@ -890,7 +1291,7 @@ impl GdiSurface {
             r(3),
             col_w,
             "Host lists",
-            &format!("{} alive", s.host_lists_alive),
+            &format!("{} alive", count(s.host_lists_alive)),
             COL_TEXT,
         );
         self.kv(
@@ -938,7 +1339,12 @@ impl GdiSurface {
             r(9),
             col_w,
             "System RAM",
-            &format!("{:.1}/{:.1} GB", gb(sys_used), gb(s.sys_total)),
+            &format!(
+                "{:.1}/{:.1} GB ({:.0}%)",
+                gb(sys_used),
+                gb(s.sys_total),
+                sys_pct
+            ),
             pct_col(sys_pct, 80.0, 90.0),
         );
         self.kv(
@@ -998,7 +1404,7 @@ fn compile_shader(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob
 struct GpuHud {
     format: DXGI_FORMAT,
     mode: u8,
-    thirds: i32,
+    advance: i32,
     w: u32,
     h: u32,
     pitch: u32,
@@ -1017,13 +1423,13 @@ struct GpuHud {
 unsafe impl Send for GpuHud {}
 
 impl GpuHud {
-    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, thirds: i32) -> Option<Self> {
+    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, advance: i32) -> Option<Self> {
         let (wide, tall) = if mode == MODE_COMPACT {
             COMPACT_SIZE
         } else {
             FULL_SIZE
         };
-        let gdi = GdiSurface::new(wide, tall, thirds)?;
+        let gdi = GdiSurface::new(wide, tall, advance)?;
         let (w, h) = (gdi.w, gdi.h);
         let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
         let ps = compile_shader(s!("ps"), s!("ps_5_1")).ok()?;
@@ -1124,7 +1530,7 @@ impl GpuHud {
             Some(Self {
                 format,
                 mode,
-                thirds,
+                advance,
                 w,
                 h,
                 pitch,
@@ -1166,7 +1572,11 @@ pub(super) struct Panel {
     snapshot: Option<Snapshot>,
     changed: bool,
     gpu: Option<GpuHud>,
-    failed: bool,
+    /// Replaced HUDs and the presents since, released after `RETIRE_AFTER`.
+    retired: Vec<(GpuHud, u32)>,
+    /// The (format, mode, scale) a HUD failed to build for; not retried.
+    failed: Option<(DXGI_FORMAT, u8, i32)>,
+    keys: Hotkeys,
 }
 
 impl Panel {
@@ -1188,12 +1598,14 @@ impl Panel {
             snapshot: None,
             changed: false,
             gpu: None,
-            failed: false,
+            retired: Vec::new(),
+            failed: None,
+            keys: Hotkeys::default(),
         }
     }
 
     pub(super) fn frame(&mut self, line: bool) {
-        poll_hotkeys();
+        self.keys.poll();
         let mode = mode_cell().load(Ordering::Relaxed);
         if mode == MODE_HIDDEN {
             self.frames = 0;
@@ -1287,20 +1699,12 @@ impl Panel {
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
-        let mode_tag = match std::env::var("VICTORY_FSR_4K")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some(p) if !p.is_empty() && p != "0" => format!("xmem FSR4-{p}"),
-            _ => {
-                if crate::pipeline::builder_runs() {
-                    "xmem RT".to_owned()
-                } else {
-                    "xmem".to_owned()
-                }
-            }
+        let mode_tag = if crate::pipeline::builder_runs() {
+            "xmem RT".to_owned()
+        } else {
+            "xmem".to_owned()
         };
+        let upscaler = upscaler();
 
         let bars_start = self.frame_times_ms.len().saturating_sub(GRAPH_BARS);
         let bars_ms: Vec<f32> = self
@@ -1321,6 +1725,8 @@ impl Panel {
                 .last_hitch
                 .map(|(hms, at)| (hms, now.saturating_duration_since(at).as_secs())),
             output_size: self.output_size,
+            render_size: upscaler.render_size(self.output_size),
+            upscaler,
             mode_tag,
             proc_cpu_pct: self.cpu.proc_pct,
             proc_cores: self.cpu.proc_cores,
@@ -1329,6 +1735,7 @@ impl Panel {
             dropped: crate::draw::dropped_now(),
             overlay_us,
             adapter,
+            cpu: cpu_name(),
             vram_used,
             vram_budget,
             shared_used,
@@ -1369,8 +1776,13 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.output_size = [width, height];
+        for (_, presents) in &mut self.retired {
+            *presents += 1;
+        }
+        self.retired
+            .retain(|(_, presents)| *presents <= RETIRE_AFTER);
         let mode = mode_cell().load(Ordering::Relaxed);
-        if mode == MODE_HIDDEN || self.failed {
+        if mode == MODE_HIDDEN {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -1380,15 +1792,21 @@ impl Panel {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
 
-        let thirds = thirds_for(height);
+        let advance = advance_for(height);
+        let key = (format, mode, advance);
+        if self.failed == Some(key) {
+            return;
+        }
         if self
             .gpu
             .as_ref()
-            .is_none_or(|g| (g.format, g.mode, g.thirds) != (format, mode, thirds))
+            .is_none_or(|g| (g.format, g.mode, g.advance) != key)
         {
-            std::mem::forget(self.gpu.take());
-            self.gpu = GpuHud::new(host, format, mode, thirds);
-            self.failed = self.gpu.is_none();
+            if let Some(old) = self.gpu.take() {
+                self.retired.push((old, 0));
+            }
+            self.gpu = GpuHud::new(host, format, mode, advance);
+            self.failed = self.gpu.is_none().then_some(key);
             self.changed = true;
         }
         let Some(gpu) = &mut self.gpu else { return };
@@ -1396,12 +1814,22 @@ impl Panel {
             gpu.update(snapshot);
         }
 
-        let left = scaled(MARGIN_LEFT, thirds);
-        let top = scaled(MARGIN_TOP, thirds);
-        let draw_w = gpu.w.min(width.saturating_sub(left as u32 * 2).max(1));
-        let draw_h = gpu.h.min(height.saturating_sub(top as u32 * 2).max(1));
-        let x = left.min(width.saturating_sub(draw_w) as i32);
-        let y = top.min(height.saturating_sub(draw_h) as i32);
+        // The edge gap follows the resolution only, so it stays the same in
+        // every corner and at every F3 +/- size.
+        let margin = (MARGIN * base_advance(height) + 3) / 6;
+        let draw_w = gpu.w.min(width.saturating_sub(margin as u32 * 2).max(1));
+        let draw_h = gpu.h.min(height.saturating_sub(margin as u32 * 2).max(1));
+        let corner = CORNER.load(Ordering::Relaxed);
+        let place = |size: u32, room: u32, far: bool| {
+            let slack = room.saturating_sub(size) as i32;
+            if far {
+                (slack - margin).max(0)
+            } else {
+                margin.min(slack)
+            }
+        };
+        let x = place(draw_w, width, corner & CORNER_RIGHT != 0);
+        let y = place(draw_h, height, corner & CORNER_BOTTOM != 0);
 
         let cmd = &list.list;
         // SAFETY: open command list, live backbuffer in COPY_DEST, live HUD resources.
@@ -1456,7 +1884,11 @@ impl Panel {
             cmd.SetDescriptorHeaps(&[Some(gpu.srv_heap.clone())]);
             cmd.SetGraphicsRootSignature(&gpu.root);
             cmd.SetPipelineState(&gpu.pso);
-            let dims = [draw_w as f32, draw_h as f32, thirds as f32 / 3.0];
+            let dims = [
+                draw_w as f32,
+                draw_h as f32,
+                gpu.gdi.ten_chars as f32 / 60.0,
+            ];
             cmd.SetGraphicsRoot32BitConstants(0, 3, dims.as_ptr().cast(), 0);
             cmd.SetGraphicsRootDescriptorTable(
                 1,
@@ -1485,5 +1917,141 @@ impl Panel {
             )]);
         }
         self.cost += began.elapsed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(stress: bool) -> Snapshot {
+        let g = |v: f64| (v * (1u64 << 30) as f64) as u64;
+        let mut c = [0.0; COUNTERS];
+        c[0] = if stress { 88_400.0 } else { 28_000.0 };
+        c[1] = if stress { 0.0 } else { 20_100.0 };
+        c[3] = 3_400.0;
+        c[4] = if stress { 41_700.0 } else { 9_300.0 };
+        c[6] = 2_800.0;
+        c[8] = if stress { 412.6 } else { 61.2 } * (1u64 << 20) as f64;
+        c[9] = if stress { 31_877.0 } else { 10_599.0 };
+        let bars = (0..GRAPH_BARS)
+            .map(|i| {
+                let base = if stress { 70.0 } else { 30.0 };
+                base * (0.8 + ((i * 37) % 11) as f32 / 20.0) + if i % 17 == 0 { 90.0 } else { 0.0 }
+            })
+            .collect();
+        Snapshot {
+            fps: if stress { 9.4 } else { 7.8 },
+            ms: if stress { 106.7 } else { 128.4 },
+            low_1pct_fps: if stress { 4.1 } else { 8.3 },
+            worst_ms: if stress { 1250.3 } else { 238.5 },
+            hitches_10s: if stress { 120 } else { 15 },
+            last_hitch: Some(if stress { (1250.0, 3) } else { (239.0, 0) }),
+            output_size: if stress { [3840, 2160] } else { [2560, 1440] },
+            render_size: if stress { [1920, 1080] } else { [2560, 1440] },
+            upscaler: if stress {
+                &Upscaler {
+                    scale: 0.5,
+                    name: "FSR 4 Performance",
+                    short: "FSR4 P",
+                }
+            } else {
+                &Upscaler {
+                    scale: 1.0,
+                    name: "Built in",
+                    short: "Built in",
+                }
+            },
+            mode_tag: "xmem RT".to_owned(),
+            proc_cpu_pct: if stress { 97.0 } else { 52.0 },
+            proc_cores: if stress { 15.6 } else { 4.1 },
+            sys_cpu_pct: if stress { 99.0 } else { 80.0 },
+            c,
+            dropped: if stress { 1834 } else { 0 },
+            overlay_us: if stress { 1210.0 } else { 433.0 },
+            adapter: if stress {
+                "AMD Radeon RX 7900 XTX (RADV NAVI31)"
+            } else {
+                "AMD Radeon RX 9070 XT (RADV GFX1201)"
+            }
+            .to_owned(),
+            cpu: if stress {
+                "AMD Ryzen 9 7950X3D 16-Core"
+            } else {
+                cpu_name()
+            },
+            vram_used: g(if stress { 23.41 } else { 11.58 }),
+            vram_budget: g(if stress { 23.98 } else { 14.52 }),
+            shared_used: g(if stress { 18.02 } else { 11.66 }),
+            vram_rt: g(if stress { 3.12 } else { 1.68 }),
+            vram_tex: g(if stress { 17.88 } else { 6.19 }),
+            vram_buf: g(if stress { 1.21 } else { 0.09 }),
+            vram_bvh: g(if stress { 0.98 } else { 0.14 }),
+            tex_alive_n: if stress { 1_284_551 } else { 55_128 },
+            tex_q_due: if stress { 12_045 } else { 1 },
+            tex_q_wait: if stress { 99_231 } else { 22_713 },
+            tex_staging: if stress { 2048 } else { 327 } << 20,
+            host_lists_alive: if stress { 18_450 } else { 2961 },
+            um_ram: g(if stress { 31.0 } else { 9.5 }),
+            um_vram: g(if stress { 12.3 } else { 2.3 }),
+            um_inplace: if stress { 148_211 } else { 21_914 },
+            um_refused: if stress { 2390 } else { 37 },
+            private_bytes: g(if stress { 22.6 } else { 3.23 }),
+            working_bytes: g(if stress { 24.1 } else { 3.29 }),
+            sys_total: g(if stress { 62.7 } else { 30.4 }),
+            sys_avail: g(if stress { 1.52 } else { 9.71 }),
+            commit_left: g(if stress { 3.4 } else { 16.9 }),
+            mem_load_pct: if stress { 97 } else { 68 },
+            bars_ms: bars,
+        }
+    }
+
+    fn write_bmp(path: &std::path::Path, surf: &GdiSurface) {
+        let (w, h) = (surf.w, surf.h);
+        let size = (w * h * 4) as usize;
+        let mut out = Vec::with_capacity(54 + size);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + size as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(w as i32).to_le_bytes());
+        out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&[0; 24]);
+        // SAFETY: the DIB is `w * h * 4` bytes.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(surf.bits, size) });
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Renders the HUD with GDI into BMPs in the folder `VICTORY_PANEL_PREVIEW`
+    /// names, for a look at the layout without the game:
+    /// `cargo test -p victory-gpu panel::tests::preview -- --ignored`.
+    #[test]
+    #[ignore]
+    fn preview() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("VICTORY_PANEL_PREVIEW").unwrap_or_else(|_| ".".to_owned()),
+        );
+        for (name, height) in [("1080p", 1080u32), ("1440p", 1440), ("2160p", 2160)] {
+            for step in [-2, 0, 2] {
+                let advance = base_advance(height) + step;
+                for (mode, (wide, tall), mode_name) in [
+                    (MODE_FULL, FULL_SIZE, "full"),
+                    (MODE_COMPACT, COMPACT_SIZE, "compact"),
+                ] {
+                    for stress in [false, true] {
+                        let surf = GdiSurface::new(wide, tall, advance).unwrap();
+                        surf.paint(&sample(stress), mode);
+                        let tag = if stress { "stress" } else { "shot" };
+                        write_bmp(
+                            &dir.join(format!("{name}-{step:+}-{mode_name}-{tag}.bmp")),
+                            &surf,
+                        );
+                    }
+                }
+            }
+        }
     }
 }

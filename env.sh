@@ -36,21 +36,21 @@ export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
 # Auto-detect Proton (matches the tested Proton-CachyOS / GE-Proton setup) unless
 # USE_SYSTEM_WINE=1 is set. Users can also set PROTON=/path/to/proton in run.conf.
 PROTON_DIR=""
-if [ "${USE_SYSTEM_WINE:-0}" != 1 ]; then
-  if [ -n "${PROTON:-}" ] && [ -x "$PROTON/files/bin/wine" ]; then
-    PROTON_DIR="$PROTON"
-  else
-    for cand in \
-      /usr/share/steam/compatibilitytools.d/proton-cachyos-slr \
-      "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
-      "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
-      "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
-      if [ -x "$cand/files/bin/wine" ]; then
-        PROTON_DIR="$cand"
-        break
-      fi
-    done
-  fi
+if [ -n "${PROTON:-}" ]; then
+  if [ ! -x "$PROTON/files/bin/wine" ]; then echo "no proton at $PROTON"; exit 1; fi
+  PROTON_DIR="$PROTON"
+  if [ "${USE_SYSTEM_WINE:-0}" = 1 ]; then export WINEPREFIX=$state/prefix-proton; fi
+elif [ "${USE_SYSTEM_WINE:-0}" != 1 ]; then
+  for cand in \
+    /usr/share/steam/compatibilitytools.d/proton-cachyos-slr \
+    "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
+    "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" \
+    "$HOME/.local/share/Steam/steamapps/common"/Proton*; do
+    if [ -x "$cand/files/bin/wine" ]; then
+      PROTON_DIR="$cand"
+      break
+    fi
+  done
 fi
 
 if [ -n "$PROTON_DIR" ]; then
@@ -67,3 +67,14 @@ else
 fi
 
 win() { printf 'Z:%s' "${1//\//\\}"; }
+
+patched() {
+  git -C "$1" diff --ignore-submodules=dirty HEAD
+  git -C "$1" submodule -q foreach --recursive 'git diff --ignore-submodules=dirty HEAD'
+}
+
+submodule_of() {
+  local name=${2##*/}
+  name=${name#*.}
+  git -C "$1" submodule -q foreach --recursive 'echo "$displaypath"' | awk -F/ -v name="${name%.patch}" '$NF == name && !found { print; found = 1 }'
+}

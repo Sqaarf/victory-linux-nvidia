@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub(crate) mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub(crate) mod display;
 pub(crate) mod dsp;

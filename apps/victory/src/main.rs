@@ -32,6 +32,11 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// (Internal) Whether the card runs the console's ray-tracing node test,
+    /// asked by a run in a process of its own; exit code 0 when it does.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    NodeProbe,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -254,6 +259,8 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::NodeProbe => std::process::exit(victory_hle::node_probe()),
     }
 }
 
