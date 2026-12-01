@@ -520,6 +520,40 @@ main(void)
             CHECK("paged: and the card reads the last writes",
                   read_mirror(mirror, 128 << 20) == ((volatile uint32_t *)at8)[0]);
          }
+         /* A large pool asked for on the card, shown whole, as xmem's combined pools are in the city (per-page
+          * handles ran the driver out of them there: one handle per run now). */
+         {
+            void *big = NULL;
+            struct timespec b0, b1;
+            clock_gettime(CLOCK_MONOTONIC, &b0);
+            const VkResult made = paged(ud, anchor, 512ull << 20, true, &big);
+            char *at9 = space + (1ull << 30);
+            const VkResult shown = big ? show_paged(ud, anchor, big, 0, 512ull << 20, at9, 3) : VK_ERROR_UNKNOWN;
+            clock_gettime(CLOCK_MONOTONIC, &b1);
+            CHECK("paged: 512 MiB on the card, shown whole", made == VK_SUCCESS && shown == VK_SUCCESS);
+            if (big && shown == VK_SUCCESS) {
+               int wrong = 0;
+               for (uint64_t pg = 0; pg < 8192; pg += 97) {
+                  ((volatile uint32_t *)((char *)big + (pg << 16)))[0] = 0xc0de0000u + (uint32_t)pg;
+                  wrong += ((volatile uint32_t *)(at9 + (pg << 16)))[0] != 0xc0de0000u + (uint32_t)pg;
+               }
+               uint64_t u[4] = {0};
+               usage(ud, anchor, u);
+               printf("     512 MiB pool on the card: made and shown in %.1f ms, %llu MiB paged on the card\n",
+                      (b1.tv_sec - b0.tv_sec) * 1e3 + (b1.tv_nsec - b0.tv_nsec) / 1e6, (unsigned long long)(u[2] >> 20));
+               CHECK("paged: its pages one memory at the window and the title address", wrong == 0);
+               CHECK("paged: the card reads a page far into it",
+                     read_mirror(mirror, (1ull << 30) + (970ull << 16)) == 0xc0de0000u + 970);
+               CHECK("paged: one page of it down to RAM and back",
+                     place_pages(ud, anchor, big, 970ull << 16, 64 << 10, false, false) == VK_SUCCESS &&
+                        ((volatile uint32_t *)(at9 + (970ull << 16)))[0] == 0xc0de0000u + 970 &&
+                        place_pages(ud, anchor, big, 970ull << 16, 64 << 10, true, false) == VK_SUCCESS &&
+                        read_mirror(mirror, (1ull << 30) + (970ull << 16)) == 0xc0de0000u + 970);
+               CHECK("paged: its title address let go", hide(ud, anchor, at9, 512ull << 20) == VK_SUCCESS);
+            }
+            if (big)
+               CHECK("paged: the large pool gone", paged_gone(ud, anchor, big) == VK_SUCCESS);
+         }
          CHECK("paged: the title address let go", hide(ud, anchor, at8, 256 << 10) == VK_SUCCESS);
          CHECK("paged: pool gone", paged_gone(ud, anchor, pw) == VK_SUCCESS);
       }

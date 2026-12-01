@@ -2017,6 +2017,7 @@ layer_FreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallb
 #define USAGE_BIT 0x01000000u
 #define CARD_CHUNK (64ull << 20)
 #define CHUNK_PAGES ((uint32_t)(CARD_CHUNK / PAGE))
+#define RUN_PAGES 256u /* the most pages a move takes at once (one handle shows them at a place) */
 #define REUSE_AFTER_NS (3ll * 1000000000ll)
 
 typedef struct Chunk {
@@ -2141,26 +2142,6 @@ pieces_ensure(Device *d, uint32_t pages)
    return true;
 }
 
-static bool
-piece_take(Chunk **chunk, uint32_t *piece)
-{
-   const int64_t now = now_ns();
-   for (uint32_t c = 0; c < paging.chunk_count; c++) {
-      Chunk *k = paging.chunks[c];
-      if (!k->free_count)
-         continue;
-      for (uint32_t i = 0; i < CHUNK_PAGES; i++)
-         if (k->free_at[i] && k->free_at[i] <= now) {
-            k->free_at[i] = 0;
-            k->free_count--;
-            *chunk = k;
-            *piece = i;
-            return true;
-         }
-   }
-   return false;
-}
-
 static void
 piece_give(Chunk *k, uint32_t piece)
 {
@@ -2200,100 +2181,189 @@ alias_showing(uint64_t at, const Pool *pool, uint64_t offset)
    return a;
 }
 
-/* Page `page` of `p` to the card (`card`) or to RAM; um.lock held. */
-static bool
-page_move(Paged *p, uint32_t page, bool card)
+/* A run of at most `want` free pieces next to one another in one chunk (the longest there is, up to `want`). */
+static uint32_t
+pieces_take_run(uint32_t want, Chunk **chunk, uint32_t *first)
 {
-   if (!!p->chunk[page] == card)
-      return true;
-   Pool *from_pool;
-   uint64_t from_offset;
-   page_place(p, page, &from_pool, &from_offset);
-   Chunk *chunk = NULL;
-   uint32_t piece = 0;
-   if (card && !piece_take(&chunk, &piece))
-      return false;
-   const uint64_t window_at = p->window + (uint64_t)page * PAGE;
-   char *ram = p->ram_view + (uint64_t)page * PAGE;
-   static uint8_t snapshot[PAGE];
-   const int64_t t0 = now_ns();
-   /* The page's card piece as the layer's own mapping of its chunk shows it. */
-   char *piece_view = card ? chunk->view + (uint64_t)piece * PAGE
-                           : p->chunk[page]->view + (uint64_t)p->piece[page] * PAGE;
-   /* Into the new place before the title sees it there. */
-   if (card) {
-      memcpy(snapshot, ram, PAGE);
-      memcpy(piece_view, snapshot, PAGE);
-   } else {
-      memcpy(snapshot, piece_view, PAGE);
-      memcpy(ram, snapshot, PAGE);
+   const int64_t now = now_ns();
+   uint32_t best = 0;
+   for (uint32_t c = 0; c < paging.chunk_count && best < want; c++) {
+      Chunk *k = paging.chunks[c];
+      if (!k->free_count)
+         continue;
+      for (uint32_t i = 0; i < CHUNK_PAGES && best < want;) {
+         if (!(k->free_at[i] && k->free_at[i] <= now)) {
+            i++;
+            continue;
+         }
+         uint32_t n = 0;
+         while (i + n < CHUNK_PAGES && n < want && k->free_at[i + n] && k->free_at[i + n] <= now)
+            n++;
+         if (n > best) {
+            best = n;
+            *chunk = k;
+            *first = i;
+         }
+         i += n;
+      }
    }
-   const int64_t t1 = now_ns();
-   /* The window's own view. */
-   Slot *old_slot = p->slot[page];
-   Slot *new_slot = NULL;
-   if (card) {
-      if (!(new_slot = place_card(chunk->pool, (uint64_t)piece * PAGE, PAGE, window_at))) {
-         piece_give(chunk, piece);
+   for (uint32_t i = 0; i < best; i++)
+      (*chunk)->free_at[*first + i] = 0;
+   if (best)
+      (*chunk)->free_count -= best;
+   return best;
+}
+
+/* Whether the title address `at` shows pages [first, first + count) of `p` where they are now. */
+static bool
+run_shown(const Paged *p, uint32_t first, uint32_t count, uint64_t at)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      Pool *pool;
+      uint64_t off;
+      page_place(p, first + i, &pool, &off);
+      if (!alias_showing(at + (uint64_t)i * PAGE, pool, off))
          return false;
-      }
-      new_slot->refs = 1;
-   } else if (!place(p->ram, (uint64_t)page * PAGE, PAGE, window_at, PROT_READ | PROT_WRITE)) {
-      return false;
    }
-   const int64_t t2 = now_ns();
-   Pool *to_pool = card ? chunk->pool : p->ram;
-   const uint64_t to_offset = card ? (uint64_t)piece * PAGE : (uint64_t)page * PAGE;
-   /* Every title address showing the page. */
-   const uint64_t page_offset = (uint64_t)page * PAGE;
-   for (uint32_t s = 0; s < p->show_count;) {
-      Show *sh = &p->shows[s];
-      if (page_offset < sh->offset || page_offset >= sh->offset + sh->size) {
-         s++;
+   return true;
+}
+
+/* Every title address showing pages [first, first + count) shown `to_pool` from `to_offset` instead (the
+ * pages' new place, contiguous there), one alias per show; a place shown something else since is left. */
+static void
+shows_follow(Paged *p, uint32_t first, uint32_t count, Pool *to_pool, uint64_t to_offset)
+{
+   const uint64_t lo = (uint64_t)first * PAGE, hi = lo + (uint64_t)count * PAGE;
+   for (uint32_t s = 0; s < p->show_count; s++) {
+      const Show *sh = &p->shows[s];
+      const uint64_t from = lo > sh->offset ? lo : sh->offset, to = hi < sh->offset + sh->size ? hi : sh->offset + sh->size;
+      if (from >= to)
+         continue;
+      const uint32_t f = (uint32_t)(from / PAGE), n = (uint32_t)((to - from) / PAGE);
+      const uint64_t at = sh->at + (from - sh->offset);
+      if (!run_shown(p, f, n, at)) {
+         /* (Some of it shown something else since: page by page, the ones still ours.) */
+         for (uint32_t i = 0; i < n; i++)
+            if (run_shown(p, f + i, 1, at + (uint64_t)i * PAGE)) {
+               const Alias *a = &um.aliases[alias_first(at + (uint64_t)i * PAGE)];
+               const uint32_t prot = (sh->prot & (PROT_READ | PROT_WRITE)) | (a->card ? 0 : ALIAS_HIDDEN);
+               alias_map(p->device, to_pool, to_offset + (uint64_t)(f + i - first) * PAGE, PAGE,
+                         at + (uint64_t)i * PAGE, prot);
+            }
          continue;
       }
-      const uint64_t at = sh->at + (page_offset - sh->offset);
-      Alias *a = alias_showing(at, from_pool, from_offset);
-      if (!a) {
-         s++; /* shown something else since: that place no longer follows the page */
-         continue;
-      }
+      const Alias *a = &um.aliases[alias_first(at)];
       const uint32_t prot = (sh->prot & (PROT_READ | PROT_WRITE)) | (a->card ? 0 : ALIAS_HIDDEN);
-      if (alias_map(p->device, to_pool, to_offset, PAGE, at, prot) != VK_SUCCESS)
-         say(1, "paged: a title address of a moved page not shown again at %#llx", (unsigned long long)at);
-      s++;
+      if (alias_map(p->device, to_pool, to_offset + (uint64_t)(f - first) * PAGE, (uint64_t)n * PAGE, at, prot) !=
+          VK_SUCCESS)
+         say(1, "paged: title addresses of moved pages not shown again at %#llx", (unsigned long long)at);
    }
-   const int64_t t3 = now_ns();
-   /* What the title wrote into the old place while the views moved. */
-   const uint64_t *was = (const uint64_t *)snapshot;
-   /* (The card's piece read once with wide copies: word by word through its uncached mapping took ~4 ms.) */
-   static uint8_t again[PAGE];
-   if (!card)
-      memcpy(again, piece_view, PAGE);
-   const uint64_t *old = card ? (const uint64_t *)ram : (const uint64_t *)again;
-   uint64_t *now = card ? (uint64_t *)window_at : (uint64_t *)ram;
-   for (uint32_t w = 0; w < PAGE / 8; w++)
+}
+
+/* Pages [first, first + count) of `p`, all of them now in RAM, to `count` pieces next to one another in `k`
+ * from `piece`; um.lock held. One handle shows the whole run at the window (each page holds a reference to it),
+ * one alias per title address showing them: per-page handles ran the driver out of them in the city. */
+static bool
+run_up(Paged *p, uint32_t first, uint32_t count, Chunk *k, uint32_t piece)
+{
+   static uint8_t snapshot[RUN_PAGES * PAGE];
+   const uint64_t bytes = (uint64_t)count * PAGE, lo = (uint64_t)first * PAGE;
+   char *ram = p->ram_view + lo, *into = k->view + (uint64_t)piece * PAGE;
+   memcpy(snapshot, ram, bytes);
+   memcpy(into, snapshot, bytes);
+   Slot *slot = place_card(k->pool, (uint64_t)piece * PAGE, bytes, p->window + lo);
+   if (!slot)
+      return false;
+   slot->refs = count;
+   shows_follow(p, first, count, k->pool, (uint64_t)piece * PAGE);
+   /* What the title wrote into RAM while the views moved. */
+   const uint64_t *was = (const uint64_t *)snapshot, *old = (const uint64_t *)ram;
+   uint64_t *now = (uint64_t *)(uintptr_t)(p->window + lo);
+   for (uint64_t w = 0; w < bytes / 8; w++)
       if (old[w] != was[w]) {
          now[w] = old[w];
          paging.repaired++;
       }
-   if (card) {
-      p->chunk[page] = chunk;
-      p->piece[page] = piece;
-      p->slot[page] = new_slot;
-      paging.card_bytes += PAGE;
-   } else {
-      Chunk *k = p->chunk[page];
-      if (old_slot)
-         slot_release(k->pool, old_slot);
-      piece_give(k, p->piece[page]);
-      p->chunk[page] = NULL;
-      p->slot[page] = NULL;
-      paging.card_bytes -= PAGE;
+   for (uint32_t i = 0; i < count; i++) {
+      p->chunk[first + i] = k;
+      p->piece[first + i] = piece + i;
+      p->slot[first + i] = slot;
    }
-   paging.moves++;
-   say(3, "paged: page %u %s: copy %.2f ms, window view %.2f ms, title views %.2f ms, rest %.2f ms", page,
-       card ? "up" : "down", (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6, (now_ns() - t3) / 1e6);
+   paging.card_bytes += bytes;
+   paging.moves += count;
+   return true;
+}
+
+/* Pages [first, first + count) of `p`, all on the card, back to RAM; um.lock held. */
+static bool
+run_down(Paged *p, uint32_t first, uint32_t count)
+{
+   static uint8_t snapshot[RUN_PAGES * PAGE], again[RUN_PAGES * PAGE];
+   const uint64_t bytes = (uint64_t)count * PAGE, lo = (uint64_t)first * PAGE;
+   char *ram = p->ram_view + lo;
+   /* (The card's pieces read once with wide copies: word by word through their uncached mapping took ~4 ms.) */
+   for (uint32_t i = 0; i < count; i++)
+      memcpy(snapshot + (uint64_t)i * PAGE, p->chunk[first + i]->view + (uint64_t)p->piece[first + i] * PAGE, PAGE);
+   memcpy(ram, snapshot, bytes);
+   if (!place(p->ram, lo, bytes, p->window + lo, PROT_READ | PROT_WRITE))
+      return false;
+   shows_follow(p, first, count, p->ram, lo);
+   for (uint32_t i = 0; i < count; i++)
+      memcpy(again + (uint64_t)i * PAGE, p->chunk[first + i]->view + (uint64_t)p->piece[first + i] * PAGE, PAGE);
+   const uint64_t *was = (const uint64_t *)snapshot, *old = (const uint64_t *)again;
+   uint64_t *now = (uint64_t *)ram;
+   for (uint64_t w = 0; w < bytes / 8; w++)
+      if (old[w] != was[w]) {
+         now[w] = old[w];
+         paging.repaired++;
+      }
+   for (uint32_t i = 0; i < count; i++) {
+      Chunk *k = p->chunk[first + i];
+      if (p->slot[first + i])
+         slot_release(k->pool, p->slot[first + i]);
+      piece_give(k, p->piece[first + i]);
+      p->chunk[first + i] = NULL;
+      p->slot[first + i] = NULL;
+   }
+   paging.card_bytes -= bytes;
+   paging.moves += count;
+   return true;
+}
+
+/* Pages [first, first + count) of `p` to the card (`card`) or to RAM, in runs; um.lock held. Pages already
+ * there stay. A run up takes the longest run of pieces next to one another there is, and the rest after it. */
+static bool
+pages_move(Paged *p, uint32_t first, uint32_t count, bool card)
+{
+   const int64_t t0 = now_ns();
+   uint32_t moved = 0;
+   for (uint32_t i = 0; i < count;) {
+      if (!!p->chunk[first + i] == card) {
+         i++;
+         continue;
+      }
+      uint32_t n = 1;
+      while (i + n < count && n < RUN_PAGES && !!p->chunk[first + i + n] != card)
+         n++;
+      if (card) {
+         Chunk *k = NULL;
+         uint32_t piece = 0, got = pieces_take_run(n, &k, &piece);
+         if (!got)
+            return false;
+         if (!run_up(p, first + i, got, k, piece)) {
+            for (uint32_t g = 0; g < got; g++)
+               piece_give(k, piece + g);
+            return false;
+         }
+         n = got;
+      } else if (!run_down(p, first + i, n)) {
+         return false;
+      }
+      moved += n;
+      i += n;
+   }
+   if (moved)
+      say(3, "paged: %u pages %s in %.2f ms", moved, card ? "up" : "down", (now_ns() - t0) / 1e6);
    return true;
 }
 
@@ -2332,11 +2402,10 @@ paged_make(Device *d, Pool *anchor, uint64_t bytes, bool card, void **data)
    p->slot = calloc(pages, sizeof(*p->slot));
    pthread_mutex_lock(&um.lock);
    map_put(&paging.windows, p->window, p);
-   uint32_t up = 0;
-   for (uint32_t i = 0; card && i < pages; i++)
-      up += page_move(p, i, true);
+   if (card && !pages_move(p, 0, pages, true))
+      say(1, "paged: a pool asked for on the card starts in RAM, in part");
    pthread_mutex_unlock(&um.lock);
-   say(2, "paged: %llu KiB at %p, %u pages on the card", (unsigned long long)(bytes >> 10), window, up);
+   say(2, "paged: %llu KiB at %p%s", (unsigned long long)(bytes >> 10), window, card ? ", on the card" : "");
    *data = window;
    return VK_SUCCESS;
 }
@@ -2349,13 +2418,24 @@ paged_show(Paged *p, uint64_t offset, uint64_t size, uint64_t at, uint32_t prot)
       size = p->size - offset;
    if (!size || ((offset | size) & (PAGE - 1)) || (at & (SMALL - 1)) || offset + size > p->size)
       return VK_ERROR_MEMORY_MAP_FAILED;
-   for (uint64_t o = 0; o < size; o += PAGE) {
+   /* One alias per run of pages next to one another where they are (RAM: the whole show at once). */
+   for (uint64_t o = 0; o < size;) {
       Pool *pool;
       uint64_t off;
       page_place(p, (uint32_t)((offset + o) / PAGE), &pool, &off);
-      VkResult r = alias_map(p->device, pool, off, PAGE, at + o, prot);
+      uint64_t n = PAGE;
+      while (o + n < size) {
+         Pool *next_pool;
+         uint64_t next_off;
+         page_place(p, (uint32_t)((offset + o + n) / PAGE), &next_pool, &next_off);
+         if (next_pool != pool || next_off != off + n)
+            break;
+         n += PAGE;
+      }
+      VkResult r = alias_map(p->device, pool, off, n, at + o, prot);
       if (r)
          return r;
+      o += n;
    }
    if (p->show_count == p->show_cap) {
       p->show_cap = p->show_cap ? p->show_cap * 2 : 16;
@@ -2396,7 +2476,7 @@ paged_place(Device *d, uint64_t window, uint64_t offset, uint64_t size, uint32_t
          for (size_t w = 0; !live && w < paging.windows.cap; w++)
             live = paging.windows.values && paging.windows.values[w] == p;
          if (live)
-            all &= page_move(p, queue[i].page, queue[i].card);
+            all &= pages_move(p, queue[i].page, 1, queue[i].card);
          pthread_mutex_unlock(&um.lock);
       }
       free(queue);
@@ -2428,10 +2508,11 @@ paged_place(Device *d, uint64_t window, uint64_t offset, uint64_t size, uint32_t
    pthread_mutex_unlock(&um.lock);
    if (up && !pieces_ensure(d, up))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   /* In runs of at most 128 pages (8 MiB), um.lock let go between them. */
    bool all = true;
-   for (uint32_t i = 0; all && i < count; i++) {
+   for (uint32_t i = 0; all && i < count; i += 128) {
       pthread_mutex_lock(&um.lock);
-      all = paged_at(window) == p && page_move(p, first + i, card);
+      all = paged_at(window) == p && pages_move(p, first + i, count - i < 128 ? count - i : 128, card);
       pthread_mutex_unlock(&um.lock);
    }
    return all ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
