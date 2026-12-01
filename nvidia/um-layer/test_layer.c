@@ -7,10 +7,13 @@
  */
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define STYPE_ALIAS ((VkStructureType)1000999001)
@@ -86,6 +89,83 @@ hide(VkDevice d, VkDeviceMemory anchor, void *at, uint64_t size)
    Alias a = {STYPE_ALIAS, 0, at, size, 0};
    VkMemoryUnmapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, &a, 0, anchor};
    return unmap2(d, &info);
+}
+
+/* crate::um's paged pools (`paged`, `place`, `usage`, `paged_gone`, `show_as` in um.rs). usage: [0] the card's
+ * memory (budget), [1] of it in use, [2] bytes of paged pools on the card, [3] moves. */
+#define PAGED_BIT 0x08000000u
+#define PLACE_BIT 0x04000000u
+#define ON_CARD_BIT 0x02000000u
+#define USAGE_BIT 0x01000000u
+
+static VkResult
+paged(VkDevice d, VkDeviceMemory anchor, uint64_t bytes, bool card, void **out)
+{
+   Alias a = {STYPE_ALIAS, 0, NULL, 0, PAGED_BIT | (card ? ON_CARD_BIT : 0)};
+   VkMemoryMapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &a, 0, anchor, 64 << 10, bytes};
+   *out = NULL;
+   return map2(d, &info, out);
+}
+
+static VkResult
+place_pages(VkDevice d, VkDeviceMemory anchor, void *window, uint64_t offset, uint64_t len, bool card, bool later)
+{
+   Alias a = {STYPE_ALIAS, 0, NULL, (uint64_t)(uintptr_t)window,
+              PLACE_BIT | (card ? ON_CARD_BIT : 0) | (later ? HIDDEN : 0)};
+   VkMemoryMapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &a, 0, anchor, offset, len};
+   void *out = NULL;
+   return map2(d, &info, &out);
+}
+
+static VkResult
+usage(VkDevice d, VkDeviceMemory anchor, uint64_t out[4])
+{
+   Alias a = {STYPE_ALIAS, 0, out, 0, USAGE_BIT};
+   VkMemoryMapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &a, 0, anchor, 0, 0};
+   void *o = NULL;
+   return map2(d, &info, &o);
+}
+
+static VkResult
+show_paged(VkDevice d, VkDeviceMemory anchor, void *window, uint64_t offset, uint64_t len, void *at, uint32_t prot)
+{
+   Alias a = {STYPE_ALIAS, 0, at, (uint64_t)(uintptr_t)window, prot};
+   VkMemoryMapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, &a, 0, anchor, offset, len};
+   void *out = NULL;
+   VkResult r = map2(d, &info, &out);
+   return r ? r : (out == at ? VK_SUCCESS : VK_ERROR_UNKNOWN);
+}
+
+static VkResult
+paged_gone(VkDevice d, VkDeviceMemory anchor, void *window)
+{
+   Alias a = {STYPE_ALIAS, 0, window, 0, PAGED_BIT};
+   VkMemoryUnmapInfoKHR info = {VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, &a, 0, anchor};
+   return unmap2(d, &info);
+}
+
+/* Writes a counter into every word of the first 64 KiB, round after round, and keeps what it last wrote. */
+struct writer {
+   volatile uint32_t *at;
+   volatile int stop;
+   uint32_t rounds;
+   uint32_t last[16384];
+};
+static void *
+writer(void *arg)
+{
+   /* Each word written once, a few at a time with pauses, so the one pass spans the movers' moves: a write the
+    * moves lose stays lost (rewriting the words round after round would hide it). */
+   struct writer *w = arg;
+   for (uint32_t i = 0; i < 16384 && !w->stop; i++) {
+      const uint32_t v = 0xa5000000u ^ (i * 2654435761u);
+      w->at[i] = v;
+      w->last[i] = v;
+      w->rounds = i + 1;
+      if ((i & 15) == 15)
+         usleep(300);
+   }
+   return NULL;
 }
 
 /* The card's device, as vkd3d-proton makes it. */
@@ -374,6 +454,75 @@ main(void)
              vkAllocateMemory(card, &hi, 0, &hogs[hog_count]) == VK_SUCCESS)
          hog_count++;
       printf("card memory taken first: %u MiB\n", hog_count * 64);
+   }
+
+   /* Paged pools (crate::um's PAGED/PLACE/USAGE, residency): pages that move between RAM and the card with
+    * their contents, where they are shown. VICTORY_UM_TEST_NO_PAGED=1 leaves this out. */
+   if (!getenv("VICTORY_UM_TEST_NO_PAGED")) {
+      const uint32_t MARK = 0x70616765u;
+      void *pw = NULL;
+      CHECK("paged: a pool of pages in RAM", paged(ud, anchor, 1 << 20, false, &pw) == VK_SUCCESS && pw);
+      if (pw) {
+         volatile uint32_t *w = pw;
+         w[0] = MARK;
+         w[(64 << 10) / 4] = MARK + 1;
+         char *at8 = space + (128 << 20);
+         CHECK("paged: shown at a title address", show_paged(ud, anchor, pw, 0, 256 << 10, at8, 3) == VK_SUCCESS);
+         CHECK("paged: the title address sees its pages", ((volatile uint32_t *)at8)[0] == MARK);
+         CHECK("paged: the card sees its pages", read_mirror(mirror, 128 << 20) == MARK);
+         CHECK("paged: first page to the card", place_pages(ud, anchor, pw, 0, 64 << 10, true, false) == VK_SUCCESS);
+         CHECK("paged: moved, the window keeps its contents", w[0] == MARK);
+         CHECK("paged: moved, the title address keeps them", ((volatile uint32_t *)at8)[0] == MARK);
+         CHECK("paged: moved, the card reads them", read_mirror(mirror, 128 << 20) == MARK);
+         CHECK("paged: the page not moved is as it was", read_mirror(mirror, (128 << 20) + (64 << 10)) == MARK + 1);
+         uint64_t use[4] = {0};
+         CHECK("paged: usage answers, the page on the card counted",
+               usage(ud, anchor, use) == VK_SUCCESS && use[0] > 0 && use[1] <= use[0] && use[2] >= (64 << 10));
+         ((volatile uint32_t *)at8)[1] = 0x5a5a5a5a;
+         CHECK("paged: a write after the move reaches the window", w[1] == 0x5a5a5a5a);
+         CHECK("paged: and the card", read_mirror(mirror, 128 << 20) == MARK);
+         struct fill pf = {mirror, (128 << 20) + 8, 0x1234abcd};
+         gpu(rec_fill, &pf);
+         CHECK("paged: the card's write reaches the processor", w[2] == 0x1234abcd);
+         CHECK("paged: back to RAM, queued", place_pages(ud, anchor, pw, 0, 64 << 10, false, true) == VK_SUCCESS);
+         CHECK("paged: queued moves done", place_pages(ud, anchor, NULL, 0, 0, false, false) == VK_SUCCESS);
+         CHECK("paged: back in RAM, contents kept", w[0] == MARK && w[1] == 0x5a5a5a5a && w[2] == 0x1234abcd);
+         CHECK("paged: the card reads them from RAM", read_mirror(mirror, (128 << 20) + 8) == 0x1234abcd);
+         uint64_t after[4] = {0};
+         CHECK("paged: usage drops", usage(ud, anchor, after) == VK_SUCCESS && after[2] + (64 << 10) <= use[2]);
+         printf("     usage: card %llu MiB, in use %llu MiB, paged on the card %llu -> %llu KiB, moves %llu -> %llu\n",
+                (unsigned long long)(use[0] >> 20), (unsigned long long)(use[1] >> 20), (unsigned long long)(use[2] >> 10),
+                (unsigned long long)(after[2] >> 10), (unsigned long long)use[3], (unsigned long long)after[3]);
+         /* Moves while the title writes: every write lands, in whichever place the page is. A writer thread
+          * counts up words of the first page through the title address, a mover sends the page back and forth. */
+         {
+            struct writer w_arg = {(volatile uint32_t *)at8, 0, 0};
+            pthread_t t;
+            pthread_create(&t, NULL, writer, &w_arg);
+            int moves_ok = 0;
+            int m = 0;
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            while (w_arg.rounds < 16384 && m < 100000) {
+               moves_ok += place_pages(ud, anchor, pw, 0, 64 << 10, m % 2 == 0, false) == VK_SUCCESS;
+               m++;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            printf("     a page's move: %.2f ms on average\n",
+                   ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / (m ? m : 1));
+            pthread_join(t, NULL);
+            int lost = 0;
+            for (uint32_t i = 0; i < w_arg.rounds; i++)
+               lost += ((volatile uint32_t *)at8)[i] != w_arg.last[i];
+            printf("     moves under writes: %d of %d moves while %u words were written once each, %d words lost\n",
+                   moves_ok, m, w_arg.rounds, lost);
+            CHECK("paged: moves while the title writes, no write lost", moves_ok == m && m >= 10 && lost == 0);
+            CHECK("paged: and the card reads the last writes",
+                  read_mirror(mirror, 128 << 20) == ((volatile uint32_t *)at8)[0]);
+         }
+         CHECK("paged: the title address let go", hide(ud, anchor, at8, 256 << 10) == VK_SUCCESS);
+         CHECK("paged: pool gone", paged_gone(ud, anchor, pw) == VK_SUCCESS);
+      }
    }
 
    /* Unmapped: the processor loses it, the card keeps its old view (RADV's keep) */
