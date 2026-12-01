@@ -249,27 +249,32 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
     /// # Safety
     /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
     #[target_feature(enable = "avx2")]
     unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> bool {
+        let diff = |k: usize| {
+            // SAFETY: callers below only ask for complete blocks inside both spans.
+            unsafe {
+                _mm256_xor_si256(
+                    _mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()),
+                )
+            }
+        };
         let mut at = 0;
-        while at < n {
-            let mut any = _mm256_setzero_si256();
-            for k in at..n.min(at + 4) {
-                // SAFETY: block `k`, inside both.
-                let (x, y) = unsafe {
-                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
-                };
-                any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
-            }
-            if _mm256_testz_si256(any, any) == 0 {
-                return true;
-            }
+        while n - at >= 4 {
+            let lo = _mm256_or_si256(diff(at), diff(at + 1));
+            let hi = _mm256_or_si256(diff(at + 2), diff(at + 3));
+            let any = _mm256_or_si256(lo, hi);
+            if _mm256_testz_si256(any, any) == 0 { return true; }
             at += 4;
         }
-        false
+        (at..n).any(|k| {
+            let v = diff(k);
+            _mm256_testz_si256(v, v) == 0
+        })
     }
     // SAFETY: the caller's.
     if unsafe { blocks(a, b, len / 32) } {
@@ -615,7 +620,7 @@ mod tests {
 
     #[test]
     fn differences_are_seen_wherever_they_are() {
-        for len in [0usize, 1, 31, 32, 33, 127, 128, 129, 200] {
+        for len in [0usize, 1, 31, 32, 33, 127, 128, 129, 200, 255, 256, 257] {
             let a = vec![7u8; len];
             // SAFETY: the vectors' bytes.
             assert!(!unsafe { differ(a.as_ptr(), a.clone().as_ptr(), len) });
