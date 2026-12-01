@@ -468,7 +468,6 @@ fn tick(ticks: u64) {
     // leaves out) and the CPU never touched; they go up after the warm ones.
     let mut seen: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
-    let want_seen = ticks.is_multiple_of(WAVE) && !pressed && moves();
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
@@ -496,12 +495,12 @@ fn tick(ticks: u64) {
                 if flags & RETIRED != 0 && age >= COLD {
                     paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
                 }
-                if want_seen
-                    && !combined
-                    && seen.len() < MOST
+                if !combined
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
-                    && seen_untouched(paged, index)
+                    && paged.views_of(index).next().is_some()
+                    && !touched_by_processor(paged, index)
+                    && paged.views_of(index).any(lazy::seen_untouched)
                 {
                     seen.push(Move {
                         id: *id,
@@ -585,9 +584,8 @@ fn tick(ticks: u64) {
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let warm = planned(up, most, true, UP, &mut budget) as usize;
-        let left = most.saturating_sub(warm);
-        if !seen.is_empty() && left != 0 && budget != 0 {
-            planned(seen, left, true, UP_SEEN, &mut budget);
+        if !seen.is_empty() {
+            planned(seen, most.saturating_sub(warm), true, UP_SEEN, &mut budget);
         }
     }
     for (runs, card, _) in &plan {
@@ -651,17 +649,6 @@ fn touched_by_processor(paged: &Paged, index: usize) -> bool {
     paged
         .views_of(index)
         .any(|view| lazy::state(view) != lazy::Kind::Pending)
-}
-
-fn seen_untouched(paged: &Paged, index: usize) -> bool {
-    let mut any_seen = false;
-    for view in paged.views_of(index) {
-        match lazy::untouched_seen(view) {
-            Some(seen) => any_seen |= seen,
-            None => return false,
-        }
-    }
-    any_seen
 }
 
 fn moves() -> bool {

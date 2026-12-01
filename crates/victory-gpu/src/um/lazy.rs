@@ -274,12 +274,10 @@ pub(crate) fn pending(at: usize) -> bool {
     state(at) == Kind::Pending
 }
 
-/// For a page never touched by the CPU at this address (pending and not
-/// retired), whether the card has already been shown it (`SEEN`); `None` if
-/// the CPU touched or retired it, or it is not lazily bound.
-pub(super) fn untouched_seen(at: usize) -> Option<bool> {
-    let e = entry(at);
-    (e & (BOUND | EAGER | REAL | KEPT | ZAPPED) == BOUND).then_some(e & SEEN != 0)
+/// Shown to the card because something it runs read it by address, and never
+/// touched by the CPU at this address (not retired either).
+pub(super) fn seen_untouched(at: usize) -> bool {
+    entry(at) & (BOUND | EAGER | REAL | KEPT | ZAPPED | SEEN) == BOUND | SEEN
 }
 
 pub(crate) fn touches(at: usize, len: usize) -> bool {
