@@ -9,7 +9,16 @@ Build and run it as the upstream README says: `./setup.sh`, `./run.sh shaders`, 
 after the mode (`run.sh` clears `VICTORY_*` from the environment), e.g.
 `./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UM_LOG=1 VICTORY_UM_RESIDENCY_LOG=2000`.
 
-## What we know (RTX 5070 12 GB, driver 620.73, resizable BAR on, 1080p, city save)
+## Update (2026-12-01): the slow mode is gone on our card
+
+A translator fix (commit 2e7e77b, the same as victory-linux-nvidia 500b13a3d) frees ~2.5 GB of VRAM that NVIDIA's
+driver kept for six city compute shaders. With it the card no longer fills up: 3 of 3 long city runs stayed in the
+fast mode (46-50 ms), and against the copying build 47.3 vs 50.9 ms with ~3.8 GB less system RAM. Peak VRAM still
+reached 11.6 GB in one run, so cards with less memory may still switch. **Updating:** run `./run.sh shaders` again
+after pulling (the shaders are translated anew; the old translations are ignored). Reports on the fixed build are the
+ones we need now. The notes below describe the build before the fix.
+
+## What we knew before the fix (RTX 5070 12 GB, driver 620.73, resizable BAR on, 1080p, city save)
 
 - The title's memory is shared with the card instead of copied: about **4 GB less system RAM** than the copying
   build (~20.5 GB in use against ~25 GB).
