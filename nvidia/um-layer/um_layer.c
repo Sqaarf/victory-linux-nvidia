@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -205,6 +206,7 @@ typedef struct Instance {
    PFN_vkGetInstanceProcAddr gipa;
    PFN_vkDestroyInstance DestroyInstance;
    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
+   PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2;
    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties;
    PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures;
    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties;
@@ -238,6 +240,7 @@ typedef struct Device {
    VkPhysicalDevice physical;
    VkPhysicalDeviceMemoryProperties memory;
    bool um; /* victory's own device: its memory is title memory */
+   bool priority; /* VK_EXT_memory_priority enabled with its feature */
    PFN_vkGetDeviceProcAddr gdpa;
    PFN_vkSetDeviceLoaderData set_loader_data;
 
@@ -379,9 +382,17 @@ static struct {
    uint32_t user_count;
    uint64_t counts[32];
    int64_t said;
+   int64_t space_declared;
+   uint64_t *static_pages; /* title page -> snapshot pool id << 32 | page + 1 */
+   uint64_t static_delay_ns, static_cap;
+   bool static_configured, static_enabled, static_attempted;
+   uint64_t pool_bytes[2];  /* live title pools: [0] RAM, [1] card */
+   float pool_priority;     /* VICTORY_UM_POOL_PRIORITY (0..1); < 0 unset */
+   bool pool_priority_read;
+   int64_t residency_every_ns, residency_said; /* VICTORY_UM_RESIDENCY_LOG=<ms>; 0 off, -1 unread */
    pthread_cond_t wake;  /* something for the card to be shown */
    bool pending, flusher;
-} um = {.lock = PTHREAD_MUTEX_INITIALIZER, .next_id = 1, .wake = PTHREAD_COND_INITIALIZER};
+} um = {.lock = PTHREAD_MUTEX_INITIALIZER, .next_id = 1, .wake = PTHREAD_COND_INITIALIZER, .residency_every_ns = -1};
 
 enum {
    C_MAPS,
@@ -732,6 +743,22 @@ user_remove(Device *d)
       }
 }
 
+static const void *find(const void *chain, VkStructureType type);
+
+/* VICTORY_UM_POOL_PRIORITY: the memory priority given to title pools and their imports; < 0 when unset. */
+static float
+pool_priority(void)
+{
+   if (!um.pool_priority_read) {
+      um.pool_priority_read = true;
+      const char *v = getenv("VICTORY_UM_POOL_PRIORITY");
+      um.pool_priority = v ? strtof(v, NULL) : -1.0f;
+      if (v && (um.pool_priority < 0.0f || um.pool_priority > 1.0f))
+         um.pool_priority = -1.0f;
+   }
+   return um.pool_priority;
+}
+
 static VkDeviceMemory
 import_into(Device *d, Pool *pool)
 {
@@ -761,9 +788,14 @@ import_into(Device *d, Pool *pool)
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
       .fd = fd,
    };
+   VkMemoryPriorityAllocateInfoEXT import_priority = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+      .pNext = &import,
+      .priority = pool_priority(),
+   };
    VkMemoryAllocateInfo info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &import,
+      .pNext = d->priority && import_priority.priority >= 0.0f ? (const void *)&import_priority : (const void *)&import,
       .allocationSize = pool->size,
       .memoryTypeIndex = type,
    };
@@ -790,6 +822,11 @@ page_entry(Pool *pool, uint64_t pool_page)
 static uint64_t
 page_wanted(uint64_t at)
 {
+   if (um.static_pages && at >= um.space_start && at + PAGE <= um.space_end) {
+      const uint64_t snapshot = um.static_pages[(at - um.space_start) / PAGE];
+      if (snapshot)
+         return snapshot;
+   }
    const uint64_t end = at + PAGE;
    Alias *best = NULL;
    uint64_t best_bytes = 0;
@@ -960,10 +997,219 @@ bound_now(Device *d)
    return v;
 }
 
+/* A one-shot locality ceiling: later CPU writes deliberately do not update these snapshots. */
+static void
+static_promote(Device *d)
+{
+   if (!um.static_configured) {
+      um.static_configured = true;
+      const char *ms = getenv("VICTORY_UM_STATIC_PROMOTE_MS");
+      const char *mb = getenv("VICTORY_UM_STATIC_PROMOTE_MB");
+      um.static_enabled = ms != NULL;
+      if (um.static_enabled) {
+         um.static_delay_ns = strtoull(ms, NULL, 0) * 1000000ull;
+         um.static_cap = (mb ? strtoull(mb, NULL, 0) : 512) << 20;
+      }
+   }
+   if (!um.static_enabled || um.static_attempted || !d->table || !um.space_declared ||
+       now_ns() - um.space_declared < (int64_t)um.static_delay_ns)
+      return;
+   um.static_attempted = true;
+   const int64_t t0 = now_ns();
+   const uint64_t pages = (um.space_end - um.space_start) / PAGE;
+   const uint64_t limit = um.static_cap / PAGE;
+   uint64_t eligible = 0, selected = 0;
+   uint64_t *title_pages = calloc(limit ? limit : 1, sizeof(*title_pages));
+   uint64_t *sources = calloc(limit ? limit : 1, sizeof(*sources));
+   Device *owner = NULL;
+   for (uint64_t p = 0; p < pages; p++) {
+      const uint64_t source = d->table[p];
+      Pool *pool = source ? map_get(&um.ids, source >> 32) : NULL;
+      if (!pool || pool->card)
+         continue;
+      eligible++;
+      if (selected < limit) {
+         title_pages[selected] = p;
+         sources[selected] = source;
+         selected++;
+         owner = pool->owner;
+      }
+   }
+   say(1, "static VRAM snapshot census: eligible %llu MiB (%llu pages), selected %llu MiB, skipped %llu MiB",
+       (unsigned long long)(eligible * PAGE >> 20), (unsigned long long)eligible,
+       (unsigned long long)(selected * PAGE >> 20), (unsigned long long)((eligible - selected) * PAGE >> 20));
+   if (!selected || !owner) {
+      say(1, "static VRAM snapshot result: no RAM pages promoted");
+      free(title_pages);
+      free(sources);
+      return;
+   }
+   um.static_pages = mmap(NULL, pages * sizeof(*um.static_pages), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   if (um.static_pages == MAP_FAILED) {
+      um.static_pages = NULL;
+      say(1, "static VRAM snapshot result: title-page table allocation failed");
+      free(title_pages);
+      free(sources);
+      return;
+   }
+   const VkMemoryPropertyFlags want =
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+   uint32_t type = UINT32_MAX;
+   for (uint32_t t = 0; t < owner->memory.memoryTypeCount; t++)
+      if (owner->memory.memoryTypes[t].propertyFlags == want) {
+         type = t;
+         break;
+      }
+   if (type == UINT32_MAX) {
+      say(1, "static VRAM snapshot result: no exportable VRAM memory type candidate");
+      free(title_pages);
+      free(sources);
+      return;
+   }
+   VkExportMemoryAllocateInfo export = {
+      .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+   };
+   VkMemoryAllocateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &export,
+      .allocationSize = selected * PAGE,
+      .memoryTypeIndex = type,
+   };
+   Pool *snapshot = calloc(1, sizeof(*snapshot));
+   snapshot->owner = owner;
+   snapshot->type = type;
+   snapshot->card = true;
+   /* A full card refuses the cap: halve it down to 64 MiB, the first `selected` pages in title order. */
+   VkResult allocated;
+   for (;;) {
+      allocated = owner->AllocateMemory(owner->device, &info, NULL, &snapshot->memory);
+      if (allocated == VK_SUCCESS)
+         break;
+      say(1, "static VRAM snapshot: %llu MiB VRAM allocation failed (VkResult %d, type %u)",
+          (unsigned long long)(info.allocationSize >> 20), allocated, type);
+      if (selected / 2 < (64ull << 20) / PAGE)
+         break;
+      selected /= 2;
+      info.allocationSize = selected * PAGE;
+   }
+   snapshot->size = info.allocationSize;
+   if (allocated) {
+      say(1, "static VRAM snapshot result: no VRAM allocation succeeded down to %llu MiB",
+          (unsigned long long)(snapshot->size >> 20));
+      free(snapshot);
+      free(title_pages);
+      free(sources);
+      return;
+   }
+   VkMemoryGetFdInfoKHR get = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+      .memory = snapshot->memory,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   void *destination = NULL;
+   if (owner->GetMemoryFdKHR(owner->device, &get, &snapshot->fd) ||
+       owner->MapMemory(owner->device, snapshot->memory, 0, snapshot->size, 0, &destination) || !destination) {
+      say(1, "static VRAM snapshot result: VRAM export or mapping failed");
+      owner->FreeMemory(owner->device, snapshot->memory, NULL);
+      free(snapshot);
+      free(title_pages);
+      free(sources);
+      return;
+   }
+   snapshot->id = um.next_id++;
+   map_put(&um.ids, snapshot->id, snapshot);
+   const int64_t t_copy = now_ns();
+   uint64_t copied = 0, failed = 0;
+   for (uint64_t i = 0; i < selected; i++) {
+      Pool *source = map_get(&um.ids, sources[i] >> 32);
+      const uint64_t offset = ((sources[i] & 0xffffffffu) - 1) * PAGE;
+      const uint64_t map_size = offset + PAGE;
+      void *read = source ? mmap(NULL, map_size, PROT_READ, MAP_SHARED, source->fd, 0) : MAP_FAILED;
+      if (read == MAP_FAILED) {
+         failed++;
+         continue;
+      }
+      memcpy((char *)destination + i * PAGE, (char *)read + offset, PAGE);
+      munmap(read, map_size);
+      const uint64_t at = um.space_start + title_pages[i] * PAGE;
+      um.static_pages[title_pages[i]] = page_entry(snapshot, i);
+      dirty(at, at + PAGE);
+      copied++;
+   }
+   say(1,
+       "static VRAM snapshot result: promoted %llu MiB (%llu pages), copy failures %llu, skipped %llu MiB, %.1f ms "
+       "(census+allocation %.1f ms, copy %.1f ms); later CPU writes are intentionally stale",
+       (unsigned long long)(copied * PAGE >> 20), (unsigned long long)copied, (unsigned long long)failed,
+       (unsigned long long)((eligible - copied) * PAGE >> 20), (now_ns() - t0) / 1e6, (t_copy - t0) / 1e6,
+       (now_ns() - t_copy) / 1e6);
+   free(title_pages);
+   free(sources);
+}
+
+/* Where the title's bound pages live, and the driver's own view of each heap (diagnostic only). */
+static void
+residency_log(Device *d)
+{
+   if (um.residency_every_ns < 0) {
+      const char *ms = getenv("VICTORY_UM_RESIDENCY_LOG");
+      um.residency_every_ns = ms ? (int64_t)strtoull(ms, NULL, 0) * 1000000ll : 0;
+   }
+   const int64_t t0 = now_ns();
+   if (!um.residency_every_ns || !d->table || t0 - um.residency_said < um.residency_every_ns)
+      return;
+   um.residency_said = t0;
+   const uint64_t pages = (um.space_end - um.space_start) / PAGE;
+   uint64_t bound[2] = {0, 0}, unknown = 0;
+   uint32_t last_id = 0;
+   Pool *last = NULL;
+   for (uint64_t p = 0; p < pages; p++) {
+      const uint64_t entry = d->table[p];
+      if (!entry)
+         continue;
+      const uint32_t id = (uint32_t)(entry >> 32);
+      if (id != last_id) {
+         last = map_get(&um.ids, id);
+         last_id = id;
+      }
+      if (last)
+         bound[last->card]++;
+      else
+         unknown++;
+   }
+   const double scan_ms = (now_ns() - t0) / 1e6;
+   char heaps[512] = "";
+   Instance *inst = d->instance;
+   if (inst && inst->GetPhysicalDeviceMemoryProperties2) {
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+      VkPhysicalDeviceMemoryProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                                                 .pNext = &budget};
+      inst->GetPhysicalDeviceMemoryProperties2(d->physical, &props);
+      size_t n = 0;
+      for (uint32_t h = 0; h < props.memoryProperties.memoryHeapCount && n < sizeof(heaps) - 64; h++)
+         n += snprintf(heaps + n, sizeof(heaps) - n, "%sheap %u%s %llu/%llu MiB", h ? ", " : "", h,
+                       (props.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " (card)" : "",
+                       (unsigned long long)(budget.heapUsage[h] >> 20), (unsigned long long)(budget.heapBudget[h] >> 20));
+   }
+   const time_t wall = time(NULL);
+   struct tm utc;
+   gmtime_r(&wall, &utc);
+   say(1,
+       "residency %02d:%02d:%02dZ: bound title pages in card pools %llu MiB, in RAM pools %llu MiB, unknown %llu; "
+       "live title pools card %llu MiB, RAM %llu MiB; driver usage/budget: %s; scan %.1f ms",
+       utc.tm_hour, utc.tm_min, utc.tm_sec, (unsigned long long)(bound[1] * PAGE >> 20),
+       (unsigned long long)(bound[0] * PAGE >> 20), (unsigned long long)unknown,
+       (unsigned long long)(um.pool_bytes[1] >> 20), (unsigned long long)(um.pool_bytes[0] >> 20), heaps, scan_ms);
+}
+
 /* Shows the card what changed since the last submission: under um.lock. */
 static void
 flush(Device *d)
 {
+   static_promote(d);
+   residency_log(d);
    if (d->free_count)
       frees_collect(d);
    if (!d->dirty_count || !d->window_count || !d->table)
@@ -1113,6 +1359,59 @@ window_remove(Device *d, VkBuffer buffer)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Pageable memory (VICTORY_UM_NO_PAGEABLE=1)                               */
+
+/* With VK_EXT_pageable_device_local_memory, NVIDIA may move vkd3d-proton's
+ * device-local memory out to system memory by itself when the card is
+ * pressed, telling no one; hidden from vkd3d-proton's devices, the card's
+ * memory stays where it was made and a full card refuses instead. */
+static bool
+no_pageable(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("VICTORY_UM_NO_PAGEABLE");
+      on = v && !strcmp(v, "1");
+   }
+   return on;
+}
+
+#define PAGEABLE_EXT "VK_EXT_pageable_device_local_memory"
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_EnumerateDeviceExtensionProperties(VkPhysicalDevice physical, const char *layer, uint32_t *count,
+                                         VkExtensionProperties *props)
+{
+   Instance *inst = instance_of(physical);
+   if (layer || !no_pageable() || inst->victory)
+      return inst->EnumerateDeviceExtensionProperties(physical, layer, count, props);
+   uint32_t n = 0;
+   VkResult r = inst->EnumerateDeviceExtensionProperties(physical, NULL, &n, NULL);
+   if (r)
+      return r;
+   VkExtensionProperties *all = calloc(n ? n : 1, sizeof(*all));
+   r = inst->EnumerateDeviceExtensionProperties(physical, NULL, &n, all);
+   if (r < 0) {
+      free(all);
+      return r;
+   }
+   uint32_t kept = 0;
+   for (uint32_t e = 0; e < n; e++)
+      if (strcmp(all[e].extensionName, PAGEABLE_EXT))
+         all[kept++] = all[e];
+   if (!props) {
+      *count = kept;
+      free(all);
+      return VK_SUCCESS;
+   }
+   const uint32_t out = *count < kept ? *count : kept;
+   memcpy(props, all, out * sizeof(*props));
+   *count = out;
+   free(all);
+   return out < kept ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------ */
 /* Instance                                                                 */
 
 static VkLayerInstanceCreateInfo *
@@ -1152,6 +1451,8 @@ layer_CreateInstance(const VkInstanceCreateInfo *info, const VkAllocationCallbac
    i->DestroyInstance = (PFN_vkDestroyInstance)gipa(*out, "vkDestroyInstance");
    i->GetPhysicalDeviceMemoryProperties =
       (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*out, "vkGetPhysicalDeviceMemoryProperties");
+   i->GetPhysicalDeviceMemoryProperties2 =
+      (PFN_vkGetPhysicalDeviceMemoryProperties2)gipa(*out, "vkGetPhysicalDeviceMemoryProperties2");
    i->GetPhysicalDeviceQueueFamilyProperties =
       (PFN_vkGetPhysicalDeviceQueueFamilyProperties)gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties");
    i->GetPhysicalDeviceFeatures = (PFN_vkGetPhysicalDeviceFeatures)gipa(*out, "vkGetPhysicalDeviceFeatures");
@@ -1231,7 +1532,7 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    /* What the layer needs of the device: dma-buf memory on both; on a card
     * device, sparse buffers, timeline semaphores and a queue of its own. */
    VkDeviceCreateInfo patched = *info;
-   const char **names = calloc(info->enabledExtensionCount + 2, sizeof(char *));
+   const char **names = calloc(info->enabledExtensionCount + 3, sizeof(char *));
    memcpy(names, info->ppEnabledExtensionNames, info->enabledExtensionCount * sizeof(char *));
    uint32_t name_count = info->enabledExtensionCount;
    const char *wanted[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
@@ -1243,6 +1544,41 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
          names[name_count++] = wanted[e];
       else
          dma_buf = false;
+   }
+   /* Memory priority: asked for on victory's device when VICTORY_UM_POOL_PRIORITY is set; on vkd3d-proton's
+    * device only noted (its imports use it when vkd3d enabled the feature itself). */
+   VkPhysicalDeviceMemoryPriorityFeaturesEXT priority_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+   bool priority = false;
+   {
+      const VkPhysicalDeviceMemoryPriorityFeaturesEXT *asked =
+         find(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT);
+      const bool enabled = has_extension(names, name_count, "VK_EXT_memory_priority");
+      if (enabled && asked && asked->memoryPriority)
+         priority = true;
+      else if (um_device && !enabled && !asked && pool_priority() >= 0.0f &&
+               supports_extension(inst, physical, "VK_EXT_memory_priority")) {
+         names[name_count++] = "VK_EXT_memory_priority";
+         priority_feature.memoryPriority = VK_TRUE;
+         priority_feature.pNext = (void *)patched.pNext;
+         patched.pNext = &priority_feature;
+         priority = true;
+      }
+   }
+   bool pageable_stripped = false;
+   if (no_pageable() && !um_device) {
+      for (uint32_t e = 0; e < name_count; e++)
+         if (!strcmp(names[e], PAGEABLE_EXT)) {
+            names[e] = names[--name_count];
+            pageable_stripped = true;
+            break;
+         }
+      VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT *pf = (VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT *)find(
+         info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT);
+      if (pf && pf->pageableDeviceLocalMemory) {
+         pf->pageableDeviceLocalMemory = VK_FALSE;
+         pageable_stripped = true;
+      }
    }
    patched.enabledExtensionCount = name_count;
    patched.ppEnabledExtensionNames = names;
@@ -1350,6 +1686,13 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    d->instance = inst;
    d->physical = physical;
    d->um = um_device && nvidia && dma_buf;
+   d->priority = priority;
+   if (no_pageable() && !um_device)
+      say(1, "pageable device-local memory hidden from this device (VICTORY_UM_NO_PAGEABLE)%s",
+          pageable_stripped ? "; it had asked for it anyway: taken out" : "");
+   if (pool_priority() >= 0.0f)
+      say(1, "pool priority %.2f: %s device %s", pool_priority(), um_device ? "victory's" : "the card's",
+          priority ? "uses it" : "cannot (no VK_EXT_memory_priority feature)");
    d->gdpa = gdpa;
    d->set_loader_data = loader ? loader->u.pfnSetDeviceLoaderData : NULL;
    inst->GetPhysicalDeviceMemoryProperties(physical, &d->memory);
@@ -1533,6 +1876,15 @@ layer_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, const Vk
       export.pNext = info->pNext;
       patched.pNext = &export;
    }
+   VkMemoryPriorityAllocateInfoEXT pool_prio = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+      .priority = pool_priority(),
+   };
+   if (d->priority && pool_prio.priority >= 0.0f &&
+       !find(info->pNext, VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)) {
+      pool_prio.pNext = patched.pNext;
+      patched.pNext = &pool_prio;
+   }
    VkResult r = d->AllocateMemory(device, &patched, alloc, out);
    if (existing)
       existing->handleTypes = saved;
@@ -1556,6 +1908,7 @@ layer_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, const Vk
    p->type = info->memoryTypeIndex;
    p->card = (d->memory.memoryTypes[p->type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
    pthread_mutex_lock(&um.lock);
+   um.pool_bytes[p->card] += p->size;
    p->id = um.next_id++;
    map_put(&um.pools, (uint64_t)*out, p);
    map_put(&um.ids, p->id, p);
@@ -1579,6 +1932,7 @@ layer_FreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallb
    }
    Pool *p = map_take(&um.pools, (uint64_t)memory);
    if (p) {
+      um.pool_bytes[p->card] -= p->size;
       map_take(&um.ids, p->id);
       /* As RADV does when a BO goes: its aliases go, and the card stops seeing it. */
       for (size_t i = 0; i < um.alias_count;) {
@@ -1619,6 +1973,7 @@ alias_call(Device *d, VkDeviceMemory memory, uint64_t offset, uint64_t size, con
       else {
          um.space_start = at;
          um.space_end = at + size;
+         um.space_declared = now_ns();
          r = VK_SUCCESS;
          say(1, "title space %#llx-%#llx", (unsigned long long)at, (unsigned long long)(at + size));
       }
@@ -2145,6 +2500,8 @@ layer_GetInstanceProcAddr(VkInstance instance, const char *name)
       return (PFN_vkVoidFunction)layer_DestroyInstance;
    if (!strcmp(name, "vkCreateDevice"))
       return (PFN_vkVoidFunction)layer_CreateDevice;
+   if (!strcmp(name, "vkEnumerateDeviceExtensionProperties"))
+      return (PFN_vkVoidFunction)layer_EnumerateDeviceExtensionProperties;
    PFN_vkVoidFunction f = device_function(name);
    if (f)
       return f;

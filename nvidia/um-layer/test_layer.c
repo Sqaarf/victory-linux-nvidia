@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define STYPE_ALIAS ((VkStructureType)1000999001)
 #define SPACE_BIT 0x80000000u
@@ -149,6 +150,16 @@ read_mirror(VkBuffer mirror, uint64_t at)
 int
 main(void)
 {
+   const int static_test = getenv("VICTORY_UM_TEST_STATIC") != NULL;
+   /* VICTORY_UM_TEST_STATIC_MB=N: an N MiB RAM pool shown whole, so the snapshot really is N MiB. */
+   const uint64_t static_mb =
+      static_test && getenv("VICTORY_UM_TEST_STATIC_MB") ? strtoull(getenv("VICTORY_UM_TEST_STATIC_MB"), NULL, 0) : 0;
+   if (static_test) {
+      char cap[32];
+      snprintf(cap, sizeof(cap), "%llu", (unsigned long long)(static_mb ? static_mb : 64));
+      setenv("VICTORY_UM_STATIC_PROMOTE_MS", "10000", 1);
+      setenv("VICTORY_UM_STATIC_PROMOTE_MB", cap, 1);
+   }
    /* crate::um's own device */
    VkInstance ui = instance("victory", "victory");
    VkPhysicalDevice up = physical(ui);
@@ -334,15 +345,78 @@ main(void)
    CHECK("first window sees a mapping past 2 GiB", read_mirror(mirror, (2ull << 30) + (4 << 20)) == 0x88888888);
    CHECK("second window sees it at its own offset", read_mirror(mirror2, 4 << 20) == 0x88888888);
 
+   /* The large snapshot's source: every 64 KiB page marked with its index, shown at +256 MiB. */
+   VkDeviceMemory big_pool = VK_NULL_HANDLE;
+   uint32_t *big_window = NULL;
+   const uint64_t big_pages = static_mb << 4;
+   char *const big_at = space + (256ull << 20);
+   if (static_mb) {
+      ai.allocationSize = static_mb << 20;
+      ai.memoryTypeIndex = ram;
+      CHECK("large RAM pool", vkAllocateMemory(ud, &ai, 0, &big_pool) == VK_SUCCESS);
+      CHECK("large RAM window",
+            vkMapMemory(ud, big_pool, 0, VK_WHOLE_SIZE, 0, (void **)&big_window) == VK_SUCCESS);
+      for (uint64_t i = 0; i < big_pages; i++)
+         big_window[i << 14] = 0xb0000000u | (uint32_t)i;
+      CHECK("large RAM pool shown whole", alias(ud, big_pool, 0, static_mb << 20, big_at, 3) == VK_SUCCESS);
+      CHECK("card sees the large pool's last page",
+            read_mirror(mirror, (256ull << 20) + ((big_pages - 1) << 16)) == (0xb0000000u | (uint32_t)(big_pages - 1)));
+   }
+
+   /* VICTORY_UM_TEST_HOG_MB: card memory taken first, as a full card in the city leaves it. */
+   VkDeviceMemory hogs[256];
+   uint32_t hog_count = 0;
+   const uint64_t hog_mb = static_mb && getenv("VICTORY_UM_TEST_HOG_MB") ? strtoull(getenv("VICTORY_UM_TEST_HOG_MB"), NULL, 0) : 0;
+   if (hog_mb) {
+      const uint32_t local = type_with(cp, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      VkMemoryAllocateInfo hi = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, 64ull << 20, local};
+      while (hog_count < 256 && (uint64_t)hog_count * 64 < hog_mb &&
+             vkAllocateMemory(card, &hi, 0, &hogs[hog_count]) == VK_SUCCESS)
+         hog_count++;
+      printf("card memory taken first: %u MiB\n", hog_count * 64);
+   }
+
    /* Unmapped: the processor loses it, the card keeps its old view (RADV's keep) */
    CHECK("unmap", hide(ud, anchor, at2, 1 << 20) == VK_SUCCESS);
    CHECK("card keeps the old view", read_mirror(mirror, 48 << 20) == 0x55555555);
 
+   if (static_test) {
+      sleep(11);
+      ram_window[(1 << 20) / 4] = 0x99999999;
+      CHECK("static snapshot copies the GPU-visible RAM page", read_mirror(mirror, 16 << 20) == 0x99999999);
+      ram_window[(1 << 20) / 4] = 0xaaaaaaaa;
+      CHECK("static snapshot is intentionally stale", read_mirror(mirror, 16 << 20) == 0x99999999);
+   }
+   if (static_mb) {
+      /* Below the cap less the ~23 smaller pages selected first: promoted, then stale. */
+      const uint64_t promoted_below = hog_mb ? (64ull << 4) - 64 : big_pages - 64, step = promoted_below / 256 ? promoted_below / 256 : 1;
+      int copied_wrong = 0, stale_wrong = 0, sampled = 0;
+      for (uint64_t i = 0; i < promoted_below; i += step) {
+         const uint64_t at = (256ull << 20) + (i << 16);
+         copied_wrong += read_mirror(mirror, at) != (0xb0000000u | (uint32_t)i);
+         big_window[i << 14] = 0xc0000000u | (uint32_t)i;
+         stale_wrong += read_mirror(mirror, at) != (0xb0000000u | (uint32_t)i);
+         sampled++;
+      }
+      printf("large snapshot: %llu MiB, %d pages sampled, %d wrong copies, %d not stale\n",
+             (unsigned long long)static_mb, sampled, copied_wrong, stale_wrong);
+      CHECK("large snapshot: sampled pages copied to VRAM", copied_wrong == 0);
+      CHECK("large snapshot: sampled pages intentionally stale", stale_wrong == 0);
+      big_window[(big_pages - 1) << 14] = 0xd0000000u;
+      CHECK("large snapshot: the last page, past the cap, stays live",
+            read_mirror(mirror, (256ull << 20) + ((big_pages - 1) << 16)) == 0xd0000000u);
+   }
+
    /* A pool goes: nothing the card sees refers to it any more */
    vkFreeMemory(ud, ram_pool, 0);
-   CHECK("card no longer sees a freed pool", read_mirror(mirror, 16 << 20) == 0);
+   CHECK("card no longer sees a freed pool",
+         read_mirror(mirror, 16 << 20) == (static_test ? 0x99999999 : 0));
    if (vram_pool)
       vkFreeMemory(ud, vram_pool, 0);
+   if (big_pool)
+      vkFreeMemory(ud, big_pool, 0);
+   for (uint32_t i = 0; i < hog_count; i++)
+      vkFreeMemory(card, hogs[i], 0);
 
    vkDestroyBuffer(card, mirror, 0);
    vkFreeMemory(card, mirror_memory, 0);
