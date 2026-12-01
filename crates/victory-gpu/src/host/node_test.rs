@@ -4,12 +4,6 @@
 //! driver that says it has the instruction (`crate::um::card_tests_nodes`):
 //! a shader compiler that does not know the probe's operation refuses the
 //! pipeline, and the node test stays inline code.
-//!
-//! The probe runs in a process of its own (`victory node-probe`, [`apart`]):
-//! a buffer made on the title's device as it is created, before unified
-//! memory lays out title memory on the card, left an RX 6700 XT's (RDNA 2)
-//! scene black and untextured for the whole run. Its own process has its own
-//! device, gone when it ends.
 
 use victory_shader::emit::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, ROOT_CBV_SPACE,
@@ -23,57 +17,6 @@ use windows::core::Interface;
 
 /// For so long the probe's one dispatch is waited for.
 const WAIT_MS: u32 = 10_000;
-
-/// For so long the probe's process is waited for.
-const APART_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// [`runs`] in a process of its own (`victory node-probe`, [`standalone`]).
-pub(super) fn apart() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let mut child = match std::process::Command::new(exe)
-        .arg("node-probe")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            tracing::info!(%error, "the ray-tracing node test's probe process does not start");
-            return false;
-        }
-    };
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < APART_WAIT => {
-                std::thread::sleep(std::time::Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                tracing::warn!(
-                    "the ray-tracing node test's probe process does not end; the node test stays inline code"
-                );
-                return false;
-            }
-        }
-    }
-}
-
-/// `victory node-probe`: [`runs`] on a device of this process's own; the
-/// exit code is 0 when the card gives the console's answer.
-pub fn standalone() -> i32 {
-    match victory_shader::emit::host::create_preferred_device() {
-        Ok(device) if runs(&device) => 0,
-        Ok(_) => 1,
-        Err(error) => {
-            tracing::info!(%error, "node probe: no host device");
-            2
-        }
-    }
-}
 
 pub(super) fn runs(device: &ID3D12Device) -> bool {
     match run(device) {
