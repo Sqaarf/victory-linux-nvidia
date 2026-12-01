@@ -1,0 +1,49 @@
+# Unified memory on NVIDIA: testing branch
+
+This branch is [CrumblePaste/VIctory-xmem-nvidia](https://github.com/CrumblePaste/VIctory-xmem-nvidia) (the NVIDIA
+route of [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)'s unified memory) with opt-in diagnostics
+from [victory-linux-nvidia](https://github.com/dfmbrollins/victory-linux-nvidia). It is **experimental**: it is here
+so people with other NVIDIA cards can tell us what they see. For playing, use the `linux` branch.
+
+Build and run it as the upstream README says: `./setup.sh`, `./run.sh shaders`, then `./run.sh play`. Switches go
+after the mode (`run.sh` clears `VICTORY_*` from the environment), e.g.
+`./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UM_LOG=1 VICTORY_UM_RESIDENCY_LOG=2000`.
+
+## What we know (RTX 5070 12 GB, driver 620.73, resizable BAR on, 1080p, city save)
+
+- The title's memory is shared with the card instead of copied: about **4 GB less system RAM** than the copying
+  build (~20.5 GB in use against ~25 GB).
+- Frame time is **bimodal**. A *fast mode* runs at **~50 ms a frame** (about as fast as the copying build). A *slow
+  mode* runs at **~200-350 ms**, with the GPU "100 % busy" at low power and almost no traffic to its own memory
+  (it is waiting on PCIe). Most runs start fast and switch to slow after seconds to minutes; some start slow.
+- At the switch, ~0.75-1.3 GB of the game's memory leaves VRAM (nvidia-smi) while Vulkan's own counters do not
+  change: the driver moves memory to system RAM by itself when the card is full, and it does not come back.
+- Did **not** stop it: memory priority on the title's pools (1.0 or 0.0), a smaller VRAM share for the title
+  (`VICTORY_UM_CARD_KEEP_MB`), hiding pageable device memory (`VICTORY_UM_NO_PAGEABLE=1`).
+  `VKD3D_CONFIG=no_descriptor_heap,no_upload_hvv` made every run slow from the start.
+
+## What to report
+
+1. GPU, VRAM size, driver version, resizable BAR on/off, output resolution, console profile.
+2. Whether you see the fast mode, and **how long it lasts** before the switch (the log's `um-frame:` lines, one a
+   second, give fps and ms per frame).
+3. `nvidia-smi --query-gpu=memory.used,memory.total --format=csv -l 2` running beside the game: the used VRAM just
+   before and after the switch.
+4. If you can, a run with `VICTORY_UM_LOG=1 VICTORY_UM_RESIDENCY_LOG=2000` (adds a line every 2 s: where the title's
+   pages live and the driver's budget) and the log.
+
+Cards with more VRAM (16 GB and up) are especially interesting: does the fast mode last there?
+
+## Switches on this branch (all off unless set)
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_UM_RESIDENCY_LOG=<ms>` | Where the title's bound pages live, pool sizes and the driver's per-heap budget, every `<ms>` |
+| `VICTORY_UM_NO_PAGEABLE=1` | Hides `VK_EXT_pageable_device_local_memory` from vkd3d-proton |
+| `VICTORY_UM_POOL_PRIORITY=<0..1>` | Memory priority on the title's pools and their imports |
+| `VICTORY_UM_STATIC_PROMOTE_MS` / `_MB` | A one-shot, deliberately stale VRAM copy of GPU-visible RAM pages: a measurement only, the picture goes wrong |
+
+## Credits and license
+
+The build and its unified-memory design are CrumblePaste's and lobomfz's (and VIctory's); see the upstream README.
+GPL-3 (see `LICENSE`); the Vulkan layer in `nvidia/um-layer` is MIT.
