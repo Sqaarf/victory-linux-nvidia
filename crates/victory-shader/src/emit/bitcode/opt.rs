@@ -64,10 +64,12 @@ pub(crate) const WIDE: u32 = 64;
 pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub(crate) const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which: every one. [`WIDE`] joined
+/// them on 2026-12-01: on an RTX 5070 (NVIDIA's driver through vkd3d-proton,
+/// the unified-memory build, city save) it took 1.9 and 3.9 ms of card time
+/// off a frame in two sessions of interleaved runs (frame 44.9 -> 42.3 ms) and
+/// 8 % off the pipelines' compile time; `VICTORY_SHADER_OPT=63` leaves it out.
+pub(crate) const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
