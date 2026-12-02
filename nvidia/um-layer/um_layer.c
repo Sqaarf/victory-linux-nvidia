@@ -31,6 +31,8 @@
 #include <vulkan/vk_layer.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <stddef.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -271,7 +273,15 @@ typedef struct Device {
    F(GetSemaphoreCounterValue);
    F(WaitSemaphores);
    F(GetDeviceMemoryCommitment);
+   F(CreateComputePipelines);
+   F(CreateGraphicsPipelines);
+   F(CreateShaderModule);
+   F(DestroyShaderModule);
+   F(DestroyPipeline);
 #undef F
+   bool heap;                 /* VK_EXT_descriptor_heap enabled: embedded samplers kept in order */
+   VkPipeline *sampler_pipes; /* the empty pipelines that named them */
+   uint32_t sampler_pipe_count;
 
    /* The card's side, on a device that opens title memory. */
    VkQueue bind_queue;
@@ -1540,6 +1550,320 @@ supports_extension(Instance *i, VkPhysicalDevice physical, const char *name)
    return found;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Embedded samplers in a fixed order                                       */
+/*
+ * With VK_EXT_descriptor_heap, NVIDIA's driver puts every distinct embedded sampler (vkd3d-proton's static
+ * samplers) in a table of the device in the order pipelines first name it, and the compiled code holds those
+ * places - and so does the key of the driver's pipeline caches (the application's VkPipelineCache and the disk
+ * cache alike). Pipelines made on several threads name them in another order every run, so a pipeline with
+ * static samplers almost never found itself in a cache another process made: ~800 pipelines (0.1-8 s each) were
+ * compiled again at every start. The layer keeps every embedded sampler it has seen in a file
+ * (VICTORY_UM_SAMPLER_LIST, append-only, shared by every process) and, when a device with descriptor heaps is
+ * made, names them all in the file's order through empty pipelines before anything else makes one, so every
+ * process gives them the same places. (Identical samplers share one place; one named once keeps it.)
+ */
+
+#define SAMPLER_BYTES 160
+
+typedef struct SamplerBuild {
+   VkSamplerCreateInfo info;
+   VkSamplerReductionModeCreateInfo reduction;
+   VkSamplerCustomBorderColorCreateInfoEXT border;
+   VkSamplerBorderColorComponentMappingCreateInfoEXT mapping;
+} SamplerBuild;
+
+static pthread_mutex_t samplers_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t *samplers_known;
+static size_t samplers_known_count, samplers_known_cap;
+static int samplers_fd = -2; /* -2: not opened yet, -1: no list */
+
+static uint64_t
+fnv64(const void *data, size_t n)
+{
+   uint64_t h = 1469598103934665603ull;
+   for (size_t i = 0; i < n; i++)
+      h = (h ^ ((const uint8_t *)data)[i]) * 1099511628211ull;
+   return h;
+}
+
+/* The sampler as bytes: its fields, then the parts of its chain that change it. 0 when the chain holds anything
+ * else (such a sampler is left to the driver's order). */
+static size_t
+sampler_bytes(const VkSamplerCreateInfo *si, uint8_t *out)
+{
+   size_t n = sizeof(*si) - offsetof(VkSamplerCreateInfo, flags);
+   memcpy(out, &si->flags, n);
+   for (const VkBaseInStructure *p = si->pNext; p; p = p->pNext) {
+      uint32_t type = (uint32_t)p->sType;
+      size_t body;
+      const void *from;
+      switch (p->sType) {
+      case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO:
+         from = &((const VkSamplerReductionModeCreateInfo *)p)->reductionMode;
+         body = sizeof(VkSamplerReductionMode);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT:
+         from = &((const VkSamplerCustomBorderColorCreateInfoEXT *)p)->customBorderColor;
+         body = sizeof(VkSamplerCustomBorderColorCreateInfoEXT) -
+                offsetof(VkSamplerCustomBorderColorCreateInfoEXT, customBorderColor);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT:
+         from = &((const VkSamplerBorderColorComponentMappingCreateInfoEXT *)p)->components;
+         body = sizeof(VkSamplerBorderColorComponentMappingCreateInfoEXT) -
+                offsetof(VkSamplerBorderColorComponentMappingCreateInfoEXT, components);
+         break;
+      default:
+         return 0;
+      }
+      if (n + 4 + body > SAMPLER_BYTES)
+         return 0;
+      memcpy(out + n, &type, 4);
+      memcpy(out + n + 4, from, body);
+      n += 4 + body;
+   }
+   return n;
+}
+
+static bool
+sampler_build(const uint8_t *in, size_t len, SamplerBuild *b)
+{
+   memset(b, 0, sizeof(*b));
+   size_t n = sizeof(b->info) - offsetof(VkSamplerCreateInfo, flags);
+   if (len < n)
+      return false;
+   b->info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+   memcpy(&b->info.flags, in, n);
+   const void **tail = &b->info.pNext;
+   while (n + 4 <= len) {
+      uint32_t type;
+      memcpy(&type, in + n, 4);
+      n += 4;
+      void *to;
+      size_t body;
+      VkBaseOutStructure *head;
+      switch (type) {
+      case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO:
+         head = (VkBaseOutStructure *)&b->reduction;
+         to = &b->reduction.reductionMode;
+         body = sizeof(VkSamplerReductionMode);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT:
+         head = (VkBaseOutStructure *)&b->border;
+         to = &b->border.customBorderColor;
+         body = sizeof(b->border) - offsetof(VkSamplerCustomBorderColorCreateInfoEXT, customBorderColor);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT:
+         head = (VkBaseOutStructure *)&b->mapping;
+         to = &b->mapping.components;
+         body = sizeof(b->mapping) - offsetof(VkSamplerBorderColorComponentMappingCreateInfoEXT, components);
+         break;
+      default:
+         return false;
+      }
+      if (n + body > len)
+         return false;
+      head->sType = (VkStructureType)type;
+      memcpy(to, in + n, body);
+      n += body;
+      *tail = head;
+      tail = (const void **)&head->pNext;
+   }
+   return n == len;
+}
+
+/* Under samplers_lock. */
+static bool
+samplers_add_known(uint64_t h)
+{
+   for (size_t i = 0; i < samplers_known_count; i++)
+      if (samplers_known[i] == h)
+         return false;
+   if (samplers_known_count == samplers_known_cap) {
+      samplers_known_cap = samplers_known_cap ? samplers_known_cap * 2 : 256;
+      samplers_known = realloc(samplers_known, samplers_known_cap * sizeof(*samplers_known));
+   }
+   samplers_known[samplers_known_count++] = h;
+   return true;
+}
+
+/* The list's samplers in its order (each once); opens the list for appending. Under samplers_lock. */
+static SamplerBuild *
+samplers_load(size_t *count)
+{
+   *count = 0;
+   if (samplers_fd == -2) {
+      const char *path = getenv("VICTORY_UM_SAMPLER_LIST");
+      samplers_fd = path && *path ? open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+   }
+   if (samplers_fd < 0)
+      return NULL;
+   off_t size = lseek(samplers_fd, 0, SEEK_END);
+   if (size <= 0)
+      return NULL;
+   uint8_t *all = malloc(size);
+   if (pread(samplers_fd, all, size, 0) != size) {
+      free(all);
+      return NULL;
+   }
+   SamplerBuild *out = calloc(size / 68 + 1, sizeof(*out));
+   for (off_t at = 0; at + 4 <= size;) {
+      uint32_t len;
+      memcpy(&len, all + at, 4);
+      if (len == 0 || len > SAMPLER_BYTES || at + 4 + (off_t)len > size)
+         break; /* a record cut short by a process that died while writing it */
+      if (samplers_add_known(fnv64(all + at + 4, len)) && sampler_build(all + at + 4, len, &out[*count]))
+         (*count)++;
+      at += 4 + len;
+   }
+   free(all);
+   return out;
+}
+
+/* Puts the embedded samplers of `stages` that the list does not have yet at its end. */
+static void
+samplers_note(const VkPipelineShaderStageCreateInfo *stages, uint32_t stage_count)
+{
+   for (uint32_t s = 0; s < stage_count; s++) {
+      const VkShaderDescriptorSetAndBindingMappingInfoEXT *mi =
+         find(stages[s].pNext, VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+      for (uint32_t m = 0; mi && m < mi->mappingCount; m++) {
+         const VkDescriptorSetAndBindingMappingEXT *map = &mi->pMappings[m];
+         const VkSamplerCreateInfo *si = NULL;
+         switch (map->source) {
+         case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT:
+            si = map->sourceData.constantOffset.pEmbeddedSampler;
+            break;
+         case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT:
+            si = map->sourceData.pushIndex.pEmbeddedSampler;
+            break;
+         case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT:
+            si = map->sourceData.indirectIndex.pEmbeddedSampler;
+            break;
+         case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT:
+            si = map->sourceData.indirectIndexArray.pEmbeddedSampler;
+            break;
+         case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
+            si = map->sourceData.shaderRecordIndex.pEmbeddedSampler;
+            break;
+         default:
+            break;
+         }
+         if (!si)
+            continue;
+         uint8_t rec[4 + SAMPLER_BYTES];
+         uint32_t len = (uint32_t)sampler_bytes(si, rec + 4);
+         if (!len)
+            continue;
+         memcpy(rec, &len, 4);
+         pthread_mutex_lock(&samplers_lock);
+         if (samplers_fd >= 0 && samplers_add_known(fnv64(rec + 4, len))) {
+            /* One write: O_APPEND keeps a record whole among several processes. */
+            if (write(samplers_fd, rec, 4 + len) != (ssize_t)(4 + len))
+               say(1, "embedded sampler list: write failed (%s)", strerror(errno));
+         }
+         pthread_mutex_unlock(&samplers_lock);
+      }
+   }
+}
+
+/* Names the list's samplers on a new device in the list's order, through empty compute pipelines. */
+static void
+samplers_name(Device *d)
+{
+   static const uint32_t empty[] = {
+      0x07230203, 0x00010300, 0x00000000, 0x00000005, 0x00000000, 0x00020011, 0x00000001, 0x0003000e, 0x00000000,
+      0x00000001, 0x0005000f, 0x00000005, 0x00000001, 0x6e69616d, 0x00000000, 0x00060010, 0x00000001, 0x00000011,
+      0x00000001, 0x00000001, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00050036,
+      0x00000002, 0x00000001, 0x00000000, 0x00000003, 0x000200f8, 0x00000004, 0x000100fd, 0x00010038};
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   pthread_mutex_lock(&samplers_lock);
+   size_t count;
+   SamplerBuild *list = samplers_load(&count);
+   const bool listed = samplers_fd >= 0;
+   pthread_mutex_unlock(&samplers_lock);
+   if (!listed) {
+      say(1, "embedded samplers: no list (VICTORY_UM_SAMPLER_LIST unset or not writable): the driver's order");
+      free(list);
+      return;
+   }
+   if (!count) {
+      say(1, "embedded samplers: the list is empty; this run starts it");
+      free(list);
+      return;
+   }
+   VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(empty), empty};
+   VkShaderModule module;
+   if (d->CreateShaderModule(d->device, &smi, NULL, &module)) {
+      free(list);
+      return;
+   }
+   enum { PER = 32 };
+   d->sampler_pipes = calloc((count + PER - 1) / PER, sizeof(VkPipeline));
+   VkDescriptorSetAndBindingMappingEXT maps[PER];
+   size_t named = 0;
+   for (size_t at = 0; at < count; at += PER) {
+      uint32_t n = (uint32_t)(count - at < PER ? count - at : PER);
+      for (uint32_t i = 0; i < n; i++)
+         maps[i] = (VkDescriptorSetAndBindingMappingEXT){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT,
+            .descriptorSet = 0,
+            .firstBinding = i,
+            .bindingCount = 1,
+            .resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT,
+            .source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT,
+            .sourceData.constantOffset = {.pEmbeddedSampler = &list[at + i].info},
+         };
+      VkShaderDescriptorSetAndBindingMappingInfoEXT mi = {
+         VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT, NULL, n, maps};
+      VkPipelineCreateFlags2CreateInfo flags = {VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, NULL,
+                                                VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT};
+      VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, &flags, 0,
+                                        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &mi, 0,
+                                         VK_SHADER_STAGE_COMPUTE_BIT, module, "main", NULL},
+                                        VK_NULL_HANDLE, VK_NULL_HANDLE, -1};
+      VkPipeline pipe;
+      VkResult r = d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &ci, NULL, &pipe);
+      if (r) {
+         say(1, "embedded samplers: naming %u of them failed (%d); the rest keep the driver's order", n, r);
+         break;
+      }
+      d->sampler_pipes[d->sampler_pipe_count++] = pipe;
+      named += n;
+   }
+   d->DestroyShaderModule(d->device, module, NULL);
+   free(list);
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   say(1, "embedded samplers: %zu named in the list's order (%.1f ms)", named,
+       (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                             const VkComputePipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
+                             VkPipeline *out)
+{
+   Device *d = device_of(device);
+   if (d->heap)
+      for (uint32_t i = 0; i < count; i++)
+         samplers_note(&infos[i].stage, 1);
+   return d->CreateComputePipelines(device, cache, count, infos, alloc, out);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                              const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *alloc,
+                              VkPipeline *out)
+{
+   Device *d = device_of(device);
+   if (d->heap)
+      for (uint32_t i = 0; i < count; i++)
+         if (infos[i].pStages)
+            samplers_note(infos[i].pStages, infos[i].stageCount);
+   return d->CreateGraphicsPipelines(device, cache, count, infos, alloc, out);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL
 layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc,
                    VkDevice *out)
@@ -1756,6 +2080,11 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    F(GetSemaphoreCounterValue);
    F(WaitSemaphores);
    F(GetDeviceMemoryCommitment);
+   F(CreateComputePipelines);
+   F(CreateGraphicsPipelines);
+   F(CreateShaderModule);
+   F(DestroyShaderModule);
+   F(DestroyPipeline);
 #undef F
    if (!d->MapMemory2)
       d->MapMemory2 = (PFN_vkMapMemory2)gdpa(*out, "vkMapMemory2KHR");
@@ -1790,6 +2119,15 @@ layer_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, co
    }
    say(2, "device %p: %s%s", (void *)*out, d->um ? "title memory pools" : "",
        d->bind_queue ? "opens title memory (queue of its own)" : "");
+   {
+      const VkPhysicalDeviceDescriptorHeapFeaturesEXT *hf =
+         find(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT);
+      d->heap = hf && hf->descriptorHeap &&
+                has_extension(info->ppEnabledExtensionNames, info->enabledExtensionCount, "VK_EXT_descriptor_heap") &&
+                d->CreateComputePipelines && d->CreateGraphicsPipelines && d->CreateShaderModule;
+      if (d->heap)
+         samplers_name(d);
+   }
    pthread_mutex_lock(&objects_lock);
    map_put(&devices, (uint64_t)(uintptr_t)key(*out), d);
    pthread_mutex_unlock(&objects_lock);
@@ -1829,6 +2167,9 @@ layer_DestroyDevice(VkDevice device, const VkAllocationCallbacks *alloc)
       d->DestroySemaphore(device, d->queues[q].done, NULL);
    if (d->bound)
       d->DestroySemaphore(device, d->bound, NULL);
+   for (uint32_t i = 0; i < d->sampler_pipe_count; i++)
+      d->DestroyPipeline(device, d->sampler_pipes[i], NULL);
+   free(d->sampler_pipes);
    d->DestroyDevice(device, alloc);
    if (d->table)
       munmap(d->table, (um.space_end - um.space_start) / PAGE * sizeof(uint64_t));
@@ -3153,6 +3494,8 @@ device_function(const char *name)
    D("vkQueueSubmit", layer_QueueSubmit)
    D("vkQueueSubmit2", layer_QueueSubmit2)
    D("vkQueueSubmit2KHR", layer_QueueSubmit2)
+   D("vkCreateComputePipelines", layer_CreateComputePipelines)
+   D("vkCreateGraphicsPipelines", layer_CreateGraphicsPipelines)
 #undef D
    return NULL;
 }
