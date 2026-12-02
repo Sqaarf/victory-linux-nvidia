@@ -9,6 +9,28 @@ Build and run it as the upstream README says: `./setup.sh`, `./run.sh shaders`, 
 after the mode (`run.sh` clears `VICTORY_*` from the environment), e.g.
 `./run.sh play VICTORY_OUTPUT=1920x1080 VICTORY_UM_LOG=1 VICTORY_UM_RESIDENCY_LOG=2000`.
 
+## Update (2026-12-01, evening): shaders stop compiling during play (branch `Kowalski`)
+
+This branch was `um-nvidia-testing`; it is now `Kowalski` (GitHub redirects the old name). What changed:
+
+- **Shader compiles during play are fixed.** NVIDIA's driver gives each embedded (static) sampler of vkd3d-proton's
+  descriptor heaps a place in a table of the device in the order pipelines first name it, and that place is part of
+  the compiled code and of the key of its pipeline caches. vkd3d makes pipelines on several threads, so the order
+  changed every run: about 800 pipelines with static samplers (0.1-8 s each) were compiled again at every start and
+  their draws were skipped until they were ready. The layer (`nvidia/um-layer`) now keeps every embedded sampler it
+  sees in `local/um-samplers.bin` and names them in that order on every device before vkd3d makes a pipeline.
+  On our RTX 5070 (city save, 1080p): 45.4 -> 42.6 ms a frame, NVIDIA's compiler 34 % -> 11 % of the CPU, no draws
+  waiting for a pipeline, the card 93 % busy (it was 68 %).
+- **Mesh shaders:** output stores are made where their values are made (from victory-linux-nvidia; ~10 % less card
+  time in our measurements).
+- **Reverted from upstream on this branch:** `hw rt` and two residency follow-ups (they cost ~8.5 ms a frame on our
+  NVIDIA card); the layer's paged memory is in but unused here.
+
+**Updating:** `./setup.sh` (rebuilds the layer), `./run.sh shaders` (the mesh change translates shaders anew), then
+`./run.sh warm` once (pipelines made before this fix were compiled with another sampler order and are not reused;
+on our machine the full warm took ~40 minutes). Pipelines met for the first time still compile once, then come from
+the cache.
+
 ## Update (2026-12-01): the slow mode is gone on our card
 
 A translator fix (commit 2e7e77b, the same as victory-linux-nvidia 500b13a3d) frees ~2.5 GB of VRAM that NVIDIA's
