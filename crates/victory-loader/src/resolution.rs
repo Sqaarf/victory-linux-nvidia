@@ -341,6 +341,50 @@ pub const FRAME_WATCHDOG_AGAIN: Site = Site {
 /// What goes at [`FRAME_WATCHDOG`] and [`FRAME_WATCHDOG_AGAIN`]: `mov ebp, 7FFFFFFFh`.
 pub const FRAME_WATCHDOG_CODE: [u8; 5] = [0xbd, 0xff, 0xff, 0xff, 0x7f];
 
+/// Those two counts alone did not hold: the count is set back to 30 in five
+/// more places, among them on every heartbeat (+0x2215c64, `mov ebx, 1Eh`,
+/// then `mov ebp, ebx`; the heartbeat is +0x22159f0, which stamps the time
+/// at +0x71b6338). After the first heartbeat the watchdog counted 30 s again,
+/// and a game thread that stalled for 30 s while frames went on ended the
+/// game at +0x2215c35 (a tester's run: rbx = rbp = 0, the countdown's path).
+/// So the jumps into the stores to address 0 are taken out instead: the
+/// countdown's at its end (`dec ebp ; je`), in both of the thread's loops.
+pub const FRAME_WATCHDOG_COUNTDOWN: Site = Site {
+    at: 0x2215c6e,
+    what: "the title's frame watchdog's countdown",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xeb], // dec ebp ; je +0x2215c76 ; mov ebx, ebp
+};
+
+/// [`FRAME_WATCHDOG_COUNTDOWN`] in the thread's other loop (the one the
+/// branch at +0x2215ad4 takes).
+pub const FRAME_WATCHDOG_COUNTDOWN_OTHER: Site = Site {
+    at: 0x2215d82,
+    what: "the title's frame watchdog's countdown, other loop",
+    bytes: &[0xff, 0xcd, 0x74, 0x04, 0x89, 0xe8], // dec ebp ; je +0x2215d8a ; mov eax, ebp
+};
+
+/// The same thread's second check: a slot of its table of 64 registered
+/// heartbeats older than 300 s (the float at +0x6159e20) also jumps to the
+/// store to address 0 (+0x2215c0c, then +0x2215c35).
+pub const FRAME_WATCHDOG_HEARTBEATS: Site = Site {
+    at: 0x2215bd8,
+    what: "the title's frame watchdog's 300 s heartbeat check",
+    bytes: &[0xc5, 0x78, 0x2e, 0xc7, 0x73, 0x2e], // vucomiss xmm8, xmm7 ; jae +0x2215c0c
+};
+
+/// The watchdog's jumps into its stores to address 0, each with where in its
+/// site's bytes the 2-byte conditional jump is.
+pub const FRAME_WATCHDOG_JUMPS: [(&Site, usize); 3] =
+    [(&FRAME_WATCHDOG_COUNTDOWN, 2), (&FRAME_WATCHDOG_COUNTDOWN_OTHER, 2), (&FRAME_WATCHDOG_HEARTBEATS, 4)];
+
+/// `site`'s bytes with the conditional jump at `jump` made a 2-byte `nop`
+/// (`66 90`).
+pub fn without_jump(site: &Site, jump: usize) -> Vec<u8> {
+    let mut code = site.bytes.to_vec();
+    code[jump..jump + 2].copy_from_slice(&[0x66, 0x90]);
+    code
+}
+
 /// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
 pub const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
 
@@ -428,6 +472,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
         asked.push((&FRAME_WATCHDOG, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
         asked.push((&FRAME_WATCHDOG_AGAIN, FRAME_WATCHDOG_CODE.to_vec(), "waits on".to_owned()));
+        for (site, jump) in FRAME_WATCHDOG_JUMPS {
+            asked.push((site, without_jump(site, jump), "never ends the game".to_owned()));
+        }
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
@@ -451,6 +498,26 @@ mod tests {
         assert_eq!(ui_pool_size(1920, 1080), 0x5200000, "Series S's own pool at 1080p");
         assert_eq!(ui_pool_size(2560, 1440), 0x5e00000, "VIctory-NVIDIA's at 1440p");
         assert_eq!(ui_pool_code(1920, 1080), [0xb9, 0x00, 0x00, 0x20, 0x05]);
+    }
+
+    /// Each watchdog jump site holds a 2-byte conditional jump where it says,
+    /// and only that jump becomes a `nop`.
+    #[test]
+    fn the_watchdog_jumps_are_taken_out() {
+        for (site, jump) in FRAME_WATCHDOG_JUMPS {
+            assert!(matches!(site.bytes[jump], 0x74 | 0x73), "{}: a je or jae", site.what);
+            let code = without_jump(site, jump);
+            assert_eq!(code.len(), site.bytes.len());
+            assert_eq!(code[jump..jump + 2], [0x66, 0x90]);
+            assert_eq!(code[..jump], site.bytes[..jump]);
+            assert_eq!(code[jump + 2..], site.bytes[jump + 2..]);
+        }
+        // The jumps' targets: the countdowns' exits to the store, and the
+        // heartbeat check's.
+        let target = |site: &Site, jump: usize| site.at + jump + 2 + site.bytes[jump + 1] as usize;
+        assert_eq!(target(&FRAME_WATCHDOG_COUNTDOWN, 2), 0x2215c76);
+        assert_eq!(target(&FRAME_WATCHDOG_COUNTDOWN_OTHER, 2), 0x2215d8a);
+        assert_eq!(target(&FRAME_WATCHDOG_HEARTBEATS, 4), 0x2215c0c);
     }
 
     #[test]

@@ -110,7 +110,7 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Change | Source |
 |---|---|
 | The title's hang handler logs and returns instead of faulting at `+0x23cf683` (`VICTORY_TITLE_WATCHDOG=1` keeps it) | this fork |
-| The title's 30-second frame watchdog (a thread that stores to address 0 after 30 s without a frame, `+0x2215c35`) waits on instead (`VICTORY_TITLE_WATCHDOG=1` keeps it) | this fork, from a tester's log |
+| The title's 30-second frame watchdog (a thread that stores to address 0 after 30 s without a heartbeat, `+0x2215c35`) waits on instead (`VICTORY_TITLE_WATCHDOG=1` keeps it): its countdowns and its 300 s heartbeat check no longer jump to the store (the count alone was set back to 30 on every heartbeat, so a 30 s stall still ended the game) | this fork, from testers' logs |
 | The command queue's suspend and resume (`0xb8`/`0xc0`, called when the game is suspended, e.g. on losing focus) answered | this fork, from a tester's log |
 | A command list's write into a fence's value wakes the events waiting for it | VIctory-NVIDIA 85c425a9 |
 | No arena storm when the low address range is full; upload room reserved at start | VIctory-NVIDIA PR #88, e69e39c5 |
