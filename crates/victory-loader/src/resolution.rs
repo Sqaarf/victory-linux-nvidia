@@ -341,7 +341,7 @@ pub const FRAME_WATCHDOG_AGAIN: Site = Site {
 /// What goes at [`FRAME_WATCHDOG`] and [`FRAME_WATCHDOG_AGAIN`]: `mov ebp, 7FFFFFFFh`.
 pub const FRAME_WATCHDOG_CODE: [u8; 5] = [0xbd, 0xff, 0xff, 0xff, 0x7f];
 
-/// Those two counts alone did not hold: the count is set back to 30 in five
+/// Those two counts alone did not hold: the count is set back to 30 in seven
 /// more places, among them on every heartbeat (+0x2215c64, `mov ebx, 1Eh`,
 /// then `mov ebp, ebx`; the heartbeat is +0x22159f0, which stamps the time
 /// at +0x71b6338). After the first heartbeat the watchdog counted 30 s again,
