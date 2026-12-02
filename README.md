@@ -1,4 +1,13 @@
-# VIctory xmem
+# VIctory xmem — `Kowalski` branch of victory-linux-nvidia
+
+> **This branch is the NVIDIA-first unified-memory build of
+> [victory-linux-nvidia](https://github.com/dfmbrollins/victory-linux-nvidia)**, based on lobomfz's
+> [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) and CrumblePaste's NVIDIA route. It adds an NVIDIA
+> layer fix that ends shader compiles during play (embedded samplers named in a fixed order), the translator's
+> wide loads by default, and our mesh-shader output change; it leaves out xmem's `hw rt` and two residency
+> follow-ups (slower on NVIDIA). Status, numbers and what to report: **[TESTING-UM-NVIDIA.md](TESTING-UM-NVIDIA.md)**.
+> After updating: `./setup.sh`, `./run.sh shaders`, then `./run.sh warm` once. The text below is xmem's.
+
 
 [VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
 A patched RADV maps the title's memory straight into the GPU, the way the
